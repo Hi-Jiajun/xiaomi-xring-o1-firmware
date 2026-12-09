@@ -1,0 +1,31 @@
+{
+  "profile_id": "0x80000003",
+  "name": "open_cool_cinema",
+  "author": "xring-o1-open-firmware",
+  "exposure_ev": -0.1,
+  "contrast": 1.12,
+  "saturation": 0.92,
+  "sharpness": 0.2,
+  "denoise_strength": 0.2,
+  "vignette_strength": -0.15,
+  "raw_bypass_hint": true,
+  "wb_gain": [0.95, 1.0, 1.06],
+  "ccm": [
+    0.98, 0.02, 0.0,
+    -0.01, 1.01, 0.0,
+    0.0, 0.03, 0.97
+  ],
+  "tone_curve": [0.0, 0.06, 0.18, 0.34, 0.5, 0.67, 0.82, 0.93, 1.0],
+  "lut": {
+    "preset": "cool",
+    "dim": 64,
+    "layout": "tile8x8",
+    "strength": 0.8
+  },
+  "watermark": {
+    "position": "frame_bar",
+    "opacity": 0.9,
+    "scale": 1.0,
+    "text": "OPEN CINEMA LUT | 开源叠加"
+  }
+}

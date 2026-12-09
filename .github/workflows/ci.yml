@@ -1,0 +1,24 @@
+name: XRING O1 Open Firmware Zero-Binary & Safety CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  hygiene-and-verify:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Run Public Hygiene & DCO 1.1 Gate
+        run: python3 -B scripts/check_hygiene.py
+      - name: Run Zero-Binary & Zero-Dump Hygiene Gate (with 37-case negative self-test)
+        run: python3 -B scripts/check_repo_hygiene.py --root . --check-dco --no-legacy-dco-allowlist --self-test
+      - name: Run All 3 Coprocessor Tooling Host Unit Test Suites
+        run: make test clean

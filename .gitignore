@@ -1,0 +1,50 @@
+# Build outputs, staging, and local caches
+.build_tmp/
+build/
+cirrus-csdsp/build/
+vdsp-xrp/build/
+isp-overlay/build/
+out/
+dist/
+
+# Compiled binaries and forbidden firmware artifacts (never commit)
+*.o
+*.a
+*.so
+*.so.*
+*.ko
+*.elf
+*.wmfw
+*.bin
+*.fw
+*.img
+*.ta
+*.mbn
+*.hex
+*.srec
+*.png
+*.xvdp
+*.xl3d
+*.xrpm
+*.xiso
+*.raw
+
+# Keys and credentials
+*.key
+*.keys
+*.pem
+*.p12
+*.pfx
+*.jks
+*.keystore
+
+# Python caches
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+
+# Editor / OS junk
+.DS_Store
+*.swp
+*~

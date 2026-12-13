@@ -2,7 +2,7 @@
 
 # XRING O1 开源固件与工具仓
 
-[![CI 状态](https://github.com/Hi-Jiajun/xiaomi-xring-o1-firmware/actions/workflows/ci.yml/badge.svg)](https://github.com/Hi-Jiajun/xiaomi-xring-o1-firmware/actions/workflows/ci.yml) [![最新版本](https://img.shields.io/github/v/release/Hi-Jiajun/xiaomi-xring-o1-firmware?include_prereleases&label=Release)](https://github.com/Hi-Jiajun/xiaomi-xring-o1-firmware/releases) [![开源许可证: Apache-2.0 OR MIT](https://img.shields.io/badge/License-Apache--2.0_OR_MIT-2563eb)](LICENSE-APACHE) [![官方文档站](https://img.shields.io/badge/Docs-UniOHOS_Portal-0A59F7)](https://uniohos.github.io/docs/zh/devices/xiaomi-dijun)
+[![CI 状态](https://github.com/Hi-Jiajun/xiaomi-xring-o1-firmware/actions/workflows/ci.yml/badge.svg)](https://github.com/Hi-Jiajun/xiaomi-xring-o1-firmware/actions/workflows/ci.yml) [![最新版本](https://img.shields.io/github/v/release/Hi-Jiajun/xiaomi-xring-o1-firmware?include_prereleases&label=Release)](https://github.com/Hi-Jiajun/xiaomi-xring-o1-firmware/releases) [![开源许可证: Apache-2.0 OR MIT](https://img.shields.io/badge/License-Apache--2.0_OR_MIT-2563eb)](#5-开源许可证贡献与安全边界) [![官方文档站](https://img.shields.io/badge/Docs-UniOHOS_Portal-0A59F7)](https://uniohos.github.io/docs/zh/devices/xiaomi-dijun)
 
 > **官方文档专题**：[Xiaomi 15S Pro（`dijun` / 玄戒 `XRING O1`）开源固件轨 — UniOHOS 文档站](https://uniohos.github.io/docs/zh/devices/xiaomi-dijun)  
 > **零原厂二进制红线**：本仓仅收纳纯文本源码、声明式预设与协议文档，严禁收纳任何 `.wmfw`/`.bin`/`.ta`/`.mbn`/`.elf` 固件文件或厂商参数转储。
@@ -20,11 +20,11 @@
 | [`cirrus-csdsp/`](cirrus-csdsp/) | 现役（`F-1`） | `Apache-2.0 OR MIT` | 纯 C11 零 `libm` `libxring_csdsp` 库与 `xring-csdsp-ctl` 命令行工具：支持 `WMFW` v1/v2/v3 与 `WMDR` v1/v2 解析校验、`CS35L43` RBJ 双二阶安全调音生成与 `CS40L26A` LRA 触感波形合成 |
 | [`vdsp-xrp/`](vdsp-xrp/) | 现役（`F-2`） | `Apache-2.0 OR MIT` | 纯 C11 零 `libm` `libxring_vdsp_xrp` 库、`xring-vdsp-ctl` 命令行工具与独立插件模板（`lut3d_plugin.c`、`denoise_3x3_plugin.c`）：覆盖 8x8 Tile `64x64x64` Square 3D LUT / `.cube` 互转、浮点与 Q0.16 定点三线性/四面体插值及 PSNR 审计、ELF32/ELF64 与 `"XVDP"` 安全校验、NPU RPMSG 16B 与 `"XRPM"` 防重放协议栈 |
 | [`isp-overlay/`](isp-overlay/) | 现役（`F-3`） | `Apache-2.0 OR MIT` | 纯 C11 零 `libm` `libxring_isp_ovl` 库、`xring-isp-ovl-ctl` 命令行工具与隔离 `-mcpu=cortex-r82` WFI 研究占位骨架（`r82_stub/`）：覆盖 `"XISO"` v1 双完整性（CRC-32 + SHA-256）叠加包、严格 `.conf`/`.json`/`.cube` 解析、`V1_7::SetColorCube` `786,432 B` RGB24 导出、`ELFCLASS64` + `248 B` `.resource_table` 静态安全审计与零毒化 `XRISP_NORMAL_BOOT` 状态机 |
-| [`docs/FIRMWARE-TIERS.md`](docs/FIRMWARE-TIERS.md) | 现役 | `Apache-2.0 OR MIT` | XRING O1 底层固件 5 级安全分层矩阵（`F-1` 至 `F-3` 路线与 Tier 4-5 红线） |
-| [`docs/CIRRUS-CS-DSP-FORMAT.md`](docs/CIRRUS-CS-DSP-FORMAT.md) | 现役 | `Apache-2.0 OR MIT` | 逐字节 `WMFW`/`WMDR` 格式规范（`F-1`） |
-| [`docs/VDSP-XRP-PLUGIN-PROTOCOL.md`](docs/VDSP-XRP-PLUGIN-PROTOCOL.md) | 现役 | `Apache-2.0 OR MIT` | XRING O1 VDSP（`hpc_xrp_hw_boot`）电源/解复位/SMMU 安全边界、XRP 命令队列与 IOVA 地图、`"XVDP"` 插件包及 8x8 Tile `64x64x64` 3D LUT 规范（`F-2`） |
-| [`docs/NPU-RPMSG-PROTOCOL.md`](docs/NPU-RPMSG-PROTOCOL.md) | 现役 | `Apache-2.0 OR MIT` | 实证 VirtIO-RPMSG 共享内存与传输规范、16B `npu_msg_header` 线缆协议及 `"XRPM"` 防重放封装（`F-2`） |
-| [`docs/ISP-OVERLAY-AND-R82-BOOT.md`](docs/ISP-OVERLAY-AND-R82-BOOT.md) | 现役 | `Apache-2.0 OR MIT` | `"XISO"` v1 叠加包规范、`V1_7::SetColorCube` `786,432 B` 对接契约及双核 Cortex-R82 `XRISP_NORMAL_BOOT` / `248 B` `.resource_table` 隔离研究规范（`F-3`） |
+| [`docs/FIRMWARE-TIERS.zh-CN.md`](docs/FIRMWARE-TIERS.zh-CN.md) | 现役 | `Apache-2.0 OR MIT` | XRING O1 底层固件 5 级安全分层矩阵（`F-1` 至 `F-3` 路线与 Tier 4-5 红线） |
+| [`docs/CIRRUS-CS-DSP-FORMAT.zh-CN.md`](docs/CIRRUS-CS-DSP-FORMAT.zh-CN.md) | 现役 | `Apache-2.0 OR MIT` | 逐字节 `WMFW`/`WMDR` 格式规范（`F-1`） |
+| [`docs/VDSP-XRP-PLUGIN-PROTOCOL.zh-CN.md`](docs/VDSP-XRP-PLUGIN-PROTOCOL.zh-CN.md) | 现役 | `Apache-2.0 OR MIT` | XRING O1 VDSP（`hpc_xrp_hw_boot`）电源/解复位/SMMU 安全边界、XRP 命令队列与 IOVA 地图、`"XVDP"` 插件包及 8x8 Tile `64x64x64` 3D LUT 规范（`F-2`） |
+| [`docs/NPU-RPMSG-PROTOCOL.zh-CN.md`](docs/NPU-RPMSG-PROTOCOL.zh-CN.md) | 现役 | `Apache-2.0 OR MIT` | 实证 VirtIO-RPMSG 共享内存与传输规范、16B `npu_msg_header` 线缆协议及 `"XRPM"` 防重放封装（`F-2`） |
+| [`docs/ISP-OVERLAY-AND-R82-BOOT.zh-CN.md`](docs/ISP-OVERLAY-AND-R82-BOOT.zh-CN.md) | 现役 | `Apache-2.0 OR MIT` | `"XISO"` v1 叠加包规范、`V1_7::SetColorCube` `786,432 B` 对接契约及双核 Cortex-R82 `XRISP_NORMAL_BOOT` / `248 B` `.resource_table` 隔离研究规范（`F-3`） |
 | [`scripts/check_repo_hygiene.py`](scripts/check_repo_hygiene.py) | 现役 | `Apache-2.0 OR MIT` | 自动化仓库卫生与 DCO 门禁（`--check-dco`、100% SPDX、0 二进制、0 hex/浮点转储数组、0 宿主机路径/隐私泄露、0 `U+00B7`，内置 27 项负向变异自测） |
 
 ---
@@ -35,7 +35,7 @@
 
 1. **绝对 0 原厂二进制**：严禁向仓库提交任何原厂或提取的固件二进制（`.wmfw`、`.bin`、`.ta`、`.mbn`、`.elf`、`.img`、`.so`、`.ko`、`.png`），严禁收纳 DSP 指令转储或原厂私有调音/波形/商业 LUT 系数数组，即便是 Tier 1/3 纯明文零验签固件也绝不入仓。
 2. **原厂满血底座 + 开源叠加共存**：主力设备只读保留原厂底座（Cirrus 喇叭保护 `.wmfw`、VDSP `{sram,srom0,dram0}.bin`、ISP `/vendor/firmware/isp_firmware` [回退 `/odm/firmware/isp_firmware`] 与 `RCam`/`MIVI`），在其上叠加开源调音配置（`F-1`）、可插拔 VDSP 开源算法插件（`F-2`，`op_id >= 0x80000000` 零命名空间冲突）与用户态影像自定义叠加包（`F-3`，`"XISO"` 与 `V1_7::SetColorCube`）。`F-3` 中的双核 Cortex-R82 占位骨架严格仅作隔离芯片研究，绝不替代主力机只读原厂拍照固件。
-3. **Tier 4-5 物理死墙（0 算力红线）**：对带硬件验签或加密的平台固件（`XRING_CONT` 容器、加密 MiTEE `.ta`、生产态 `npu.img`、T800 基带、MT6639 无线、UWB、NFC 与触控固件）永久投入 0 算力、永久只读保留。详见 [`docs/FIRMWARE-TIERS.md`](docs/FIRMWARE-TIERS.md)。
+3. **Tier 4-5 物理死墙（0 算力红线）**：对带硬件验签或加密的平台固件（`XRING_CONT` 容器、加密 MiTEE `.ta`、生产态 `npu.img`、T800 基带、MT6639 无线、UWB、NFC 与触控固件）永久投入 0 算力、永久只读保留。详见 [`docs/FIRMWARE-TIERS.zh-CN.md`](docs/FIRMWARE-TIERS.zh-CN.md)。
 4. **硬件物理安全优先**：
    - **`F-1`（`cirrus-csdsp/`）**：硬编码 **`VBST <= 64%`**（`<= 7040 mV`）升压上限、扬声器 `<= 0.0 dB` 增益上限、热保护/RMS 限幅/直流阻抗窗口，以及 LRA 振幅、占空比、单段时长、F0 谐振频窗与零直流偏移门禁。
    - **`F-2`（`vdsp-xrp/`）**：Fail-Closed ELF32/ELF64 越界/对齐/W^X/MMIO 与 VDSP IOVA 保留区拦截（封锁 `0xE9000000..0xE9FFFFFF` 及原厂 SRAM/SROM/COMM/MDR/DTS 禁区）、`"XVDP"` CRC-32 插件清单、严格 `[0.0, 1.0]` 有限值 3D LUT 校验，以及 `"XRPM"` CRC-32 + 64 槽滑动窗口防重放 RPMSG 帧保护。
@@ -47,16 +47,15 @@
 
 ---
 
-## 3. 快速上手（30 秒宿主机验证）
+## 3. 快速上手（宿主机快测与完整跨架构验证）
 
 ```sh
-# 运行仓库卫生与 DCO 门禁及负向变异自测
+# 1. 宿主机基础快测（零外部 OHOS SDK 依赖，与 CI 口径一致）
 make hygiene-selftest
-
-# 编译宿主机库/CLI 并运行 F-1 + F-2 + F-3 全部单元测试
 make host test
 
-# 运行完整 F-1 + F-2 + F-3 L1-L3 纯离线闭环门禁（产物落 .build_tmp/out）
+# 2. 完整 F-1 + F-2 + F-3 跨架构 L1-L3 离线验证闭环（产物落 .build_tmp/out）
+# 运行前须在本地提供 aarch64-linux-ohos sysroot、LLVM 工具链/builtins 及可写输出目录。
 make verify
 ```
 

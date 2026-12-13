@@ -2,7 +2,7 @@
 
 # XRING O1 Open Firmware
 
-[![CI](https://github.com/Hi-Jiajun/xiaomi-xring-o1-firmware/actions/workflows/ci.yml/badge.svg)](https://github.com/Hi-Jiajun/xiaomi-xring-o1-firmware/actions/workflows/ci.yml) [![Latest Release](https://img.shields.io/github/v/release/Hi-Jiajun/xiaomi-xring-o1-firmware?include_prereleases&label=Release)](https://github.com/Hi-Jiajun/xiaomi-xring-o1-firmware/releases) [![License: Apache-2.0 OR MIT](https://img.shields.io/badge/License-Apache--2.0_OR_MIT-2563eb)](LICENSE-APACHE) [![Docs Portal](https://img.shields.io/badge/Docs-UniOHOS_Portal-0A59F7)](https://uniohos.github.io/docs/devices/xiaomi-dijun)
+[![CI](https://github.com/Hi-Jiajun/xiaomi-xring-o1-firmware/actions/workflows/ci.yml/badge.svg)](https://github.com/Hi-Jiajun/xiaomi-xring-o1-firmware/actions/workflows/ci.yml) [![Latest Release](https://img.shields.io/github/v/release/Hi-Jiajun/xiaomi-xring-o1-firmware?include_prereleases&label=Release)](https://github.com/Hi-Jiajun/xiaomi-xring-o1-firmware/releases) [![License: Apache-2.0 OR MIT](https://img.shields.io/badge/License-Apache--2.0_OR_MIT-2563eb)](#5-license-contributing-and-security) [![Docs Portal](https://img.shields.io/badge/Docs-UniOHOS_Portal-0A59F7)](https://uniohos.github.io/docs/devices/xiaomi-dijun)
 
 > **Official Documentation**: [Xiaomi 15S Pro (`dijun` / `XRING O1`) Open Firmware Track — UniOHOS Docs Portal](https://uniohos.github.io/docs/devices/xiaomi-dijun)  
 > **Zero Vendor Binaries**: Pure-source firmware tooling, safety validators, and declarative presets only; zero extracted `.wmfw`/`.bin`/`.ta`/`.mbn`/`.elf` payloads.
@@ -47,16 +47,15 @@ This repository strictly contains **source code, declarative text presets, and d
 
 ---
 
-## 3. Quick Start (30-Second Host Verification)
+## 3. Quick Start (Host Quick Tests vs Full Cross-Arch Verification)
 
 ```sh
-# Run repository hygiene + DCO gate including negative mutation self-test
+# 1. Host quick verification (zero external OHOS SDK required; matches CI)
 make hygiene-selftest
-
-# Build cirrus-csdsp, vdsp-xrp, and isp-overlay for the host and execute unit tests
 make host test
 
-# Run full F-1 + F-2 + F-3 L1-L3 offline verification pipelines (outputs to .build_tmp/out)
+# 2. Full F-1 + F-2 + F-3 L1-L3 cross-arch verification pipeline
+# Requires local aarch64-linux-ohos sysroot, LLVM toolchain/builtins, and writable .build_tmp/out.
 make verify
 ```
 
@@ -70,7 +69,7 @@ make verify
 
 ---
 
-## 5. License, Contributing & Security
+## 5. License, Contributing and Security
 
 - Dual-licensed under **`Apache-2.0 OR MIT`** ([`LICENSE-APACHE`](LICENSE-APACHE), [`LICENSE-MIT`](LICENSE-MIT)).
 - All commits must include a Developer Certificate of Origin sign-off (`Signed-off-by: Name <email>`). See [`CONTRIBUTING.md`](CONTRIBUTING.md).

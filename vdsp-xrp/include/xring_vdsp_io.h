@@ -32,12 +32,34 @@ XRING_VDSP_API int xring_vdsp_read_file_bounded(
     uint8_t **out_buf,
     size_t *out_len);
 
+/* Output path protection flags for xring_vdsp_write_file_safe(). */
+#define XRING_VDSP_WRITE_FLAG_FORCE (1u << 0)
+
+typedef struct {
+    uint32_t           flags;
+    const char *const *protected_inputs;
+    size_t             protected_input_count;
+} xring_vdsp_write_opts_t;
+
 /* Atomic file write using segmented openat(O_NOFOLLOW), O_CREAT|O_EXCL temp
  * file (mode 0644), and renameat(). Never invokes chmod/fchmod/fchmodat. */
 XRING_VDSP_API int xring_vdsp_write_file_atomic(
     const char *path,
     const uint8_t *data,
     size_t len);
+
+/* Hardened output writer that refuses:
+ *   - symlink leaf/parents, directories, FIFOs, and non-regular files;
+ *   - colliding with any protected input path (canonical parent+base or st_dev/st_ino);
+ *   - overwriting any existing regular file unless XRING_VDSP_WRITE_FLAG_FORCE is set;
+ *   - overwriting protected base firmware files (.wmfw, .mbn, .ta, .fw, .ko, .so, .elf,
+ *     isp_firmware, npu_fw.bin, sram.bin, or existing files carrying WMFW/XRING_CONT/ELF
+ *     headers) EVEN WHEN XRING_VDSP_WRITE_FLAG_FORCE is set. */
+XRING_VDSP_API int xring_vdsp_write_file_safe(
+    const char *path,
+    const uint8_t *data,
+    size_t len,
+    const xring_vdsp_write_opts_t *opts);
 
 /* IEEE 802.3 CRC-32 (bitwise, zero large lookup tables, thread-safe). */
 XRING_VDSP_API uint32_t xring_vdsp_crc32_update(

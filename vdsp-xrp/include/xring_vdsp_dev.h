@@ -95,8 +95,12 @@ typedef struct {
     int             inject_heap_open_err;     /* negative errno injected on dma_heap open */
     int             inject_heap_alloc_err;    /* negative errno injected on DMA_HEAP_IOCTL_ALLOC */
     int             inject_mmap_err;          /* negative errno injected on dmabuf mmap */
+    int             inject_munmap_err;        /* negative errno injected on dmabuf munmap */
     int             inject_map_err;           /* negative errno injected on VDSP_IOCTL_MAP */
     int             inject_unmap_err;         /* negative errno injected on VDSP_IOCTL_UNMAP */
+    bool            inject_unmap_skip_probe;  /* true -> inject_unmap_err skips fd=-1/size=0 ABI probe */
+    int             inject_close_dmabuf_err;  /* negative errno injected on dmabuf close */
+    int             inject_close_queue_err;   /* negative errno injected on queue fd close */
     int             inject_sync_err;          /* negative errno injected on DMA_BUF_IOCTL_SYNC */
     uint32_t        inject_sync_fail_after;   /* fail the N-th (1-based) DMA_BUF_IOCTL_SYNC call */
     int             inject_enqueue_err;       /* negative errno injected on XRP_IOCTL_ENQUEUE */
@@ -104,11 +108,24 @@ typedef struct {
     int             inject_cancel_err;        /* negative errno injected on XRP_IOCTL_CANCEL */
     bool            inject_timeout;           /* true -> XRP_IOCTL_WAIT returns -ETIMEDOUT */
     bool            inject_pil_reg_timeout;   /* true -> 0x31 PIL register hangs (no ch7 RX, -ETIMEDOUT/-EBUSY) */
+    bool            inject_pil_unload_timeout;/* true -> 0x51 PIL unload hangs (-ETIMEDOUT/-EBUSY) */
+    uint32_t        inject_pil_unload_status; /* non-zero -> 0x51 PIL unload fails with non-zero status leaving PIL loaded */
     bool            strict_sram_cmd_dispatch; /* true -> mirror sram.bin jump table (reject unknown cmd_type) */
     bool            inject_cancel_busy;       /* true -> XRP_IOCTL_CANCEL on active task returns -EBUSY (status=1) */
     bool            inject_cancel_busy_drain_ok; /* true -> grace WAIT after -EBUSY completes and drains task */
     bool            inject_zero_msg_id;       /* true -> XRP_IOCTL_ENQUEUE returns bogus msg_id=0 */
+    bool            inject_zero_msg_id_enqueued; /* true -> ENQUEUE actually queues task/PIL yet replies msg_id=0 */
     bool            inject_wrong_wait_msg_id; /* true -> XRP_IOCTL_WAIT returns mismatched msg_id */
+    uint32_t        inject_reply_cmd_num;     /* non-zero -> override reply cmds.cmd_num (e.g. 2) */
+    bool            inject_reply_cmd_type_override; /* true -> override reply cmds.cmd_type */
+    uint32_t        inject_reply_cmd_type;    /* replacement cmds.cmd_type when override active */
+    uint32_t        inject_reply_cmd_status;  /* non-zero -> override reply dsp_cmds[0].status */
+    uint32_t        inject_reply_inline_magic;/* non-zero -> override open-diag inline magic */
+    uint32_t        inject_reply_inline_status;/* non-zero -> override open-diag inline status word */
+    bool            inject_reply_valid_len_override; /* true -> override open-diag valid length */
+    uint32_t        inject_reply_valid_len;   /* replacement open-diag valid length when active */
+    bool            inject_reply_bad_crc;     /* true -> corrupt open-diag inline CRC-32 word */
+    bool            inject_reply_short_inline;/* true -> truncate open-diag out_data_size to 8 */
     uint32_t        inject_bad_iova;          /* non-zero -> VDSP_IOCTL_MAP returns this adversarial IOVA */
     uint32_t        inject_open_eintr_count;  /* transient -EINTR count injected on open */
     uint32_t        inject_eintr_count;       /* transient -EINTR count injected on ioctl */
@@ -148,8 +165,12 @@ typedef struct {
     uint64_t        sync_before_map_violations;
     uint64_t        close_while_mapped_violations;
     uint64_t        close_while_cpu_mapped_violations;
+    uint64_t        unmap_while_pil_loaded_violations; /* MUST remain 0: VDSP_IOCTL_UNMAP while PIL still registered */
     uint64_t        kernel_release_unmaps;    /* mappings reclaimed by queue_release on last xvp_fd close */
     uint64_t        kernel_release_cleared_tasks; /* tasks cleared by queue_release on last xvp_fd close */
+    uint64_t        kernel_release_unloaded_pils; /* registered PIL slots cleared by queue_release on last xvp_fd close */
+    int             deferred_reclaim_pending; /* deferred reclamation records retained awaiting last xvp_fd close */
+    uint64_t        deferred_reclaim_completed; /* deferred reclamation records cleanly reclaimed on confirmed release */
     uint64_t        handshake_calls;          /* successful 0x21 -> 0x22 handshakes */
     uint64_t        pil_register_calls;       /* successful 0x31 PIL registrations */
     uint64_t        pil_exec_calls;           /* successful 0x41 custom PIL op runs */
@@ -257,6 +278,12 @@ typedef struct {
     bool      cpu_mapped;
     bool      has_owner;
     pthread_t owner_thread;
+    int       last_cleanup_error; /* preserved rollback/unmap/munmap/close failure errno */
+    int       dmabuf_close_error; /* preserved close(dmabuf_fd) diagnostic errno */
+    bool      dmabuf_close_attempted; /* true once Linux POSIX close(dmabuf_fd) ran */
+    bool      has_dmabuf_id;      /* true when POSIX (st_dev, st_ino) captured before close */
+    uint64_t  dmabuf_dev;
+    uint64_t  dmabuf_ino;
 } xring_vdsp_dmabuf_map_t;
 
 /* Request parameters for xring_vdsp_submit_and_wait(). */
@@ -270,6 +297,7 @@ typedef struct {
     uint32_t                    cmd_type;          /* xrp_vdsp_cmds.cmd_type (default 0) */
     uint32_t                    timeout_ms;        /* 1..100000 ms (0 -> 1000 ms default) */
     bool                        allow_stock_op_id; /* false: fail-closed on op_id < 0x80000000 */
+    bool                        allow_open_diag_on_posix; /* false: refuse sending open-diag cmd_type=0 to live POSIX /dev/xvp_queue */
     const uint8_t              *in_data;           /* optional input payload copied to input DMA-BUF */
     size_t                      in_len;            /* 0 .. 64 MiB - 256 B */
     uint8_t                    *out_data;          /* optional output buffer populated from output DMA-BUF */
@@ -308,12 +336,16 @@ typedef struct {
     bool                       cancel_busy;        /* true if task remained in-flight (-EBUSY) after grace drain */
     bool                       drain_completed;    /* true if bounded grace WAIT drained an -EBUSY task */
     bool                       unmap_deferred_to_release; /* true if VDSP_IOCTL_UNMAP deferred to close(xvp_fd) for SMMU safety */
+    bool                       deferred_release_pending;  /* true if deferred records await final /dev/xvp_queue close */
+    uint32_t                   deferred_pending_count;    /* number of deferred DMA-BUF records retained by coordinator */
     bool                       exception_active;
     uint32_t                   eintr_retries;
     uint32_t                   map_count;
     uint32_t                   unmap_count;
     uint32_t                   sync_count;
     uint32_t                   prefetch_guard_bytes; /* XRING_VDSP_PREFETCH_GUARD_BYTES (256) */
+    int                        cleanup_error_code;   /* preserved teardown/rollback errno separate from error_code */
+    char                       cleanup_stage[32];    /* stage where cleanup_error_code occurred (if non-zero) */
     char                       stage[32];
 } xring_vdsp_submit_report_t;
 
@@ -354,6 +386,15 @@ XRING_VDSP_API int xring_vdsp_parse_nsid_hex(
  * with returned buffer fd_flags = O_RDWR | O_CLOEXEC.
  * Always closes the heap device fd before returning.
  */
+/* Detailed rollback/close diagnostics for xring_vdsp_dmabuf_alloc_ex(). */
+typedef struct {
+    int  heap_close_error;       /* non-zero if close(heap_fd) failed after DMA_HEAP_IOCTL_ALLOC */
+    int  dmabuf_close_error;     /* non-zero if rollback close(dmabuf_fd) also failed */
+    int  dmabuf_stash_error;     /* non-zero if persisting unclosed non-POSIX dmabuf_fd failed */
+    int  unclosed_dmabuf_fd;     /* >= 0 if non-POSIX dmabuf_fd remains open awaiting retry; -1 otherwise */
+    bool dmabuf_stashed_for_retry;
+} xring_vdsp_dmabuf_alloc_diag_t;
+
 XRING_VDSP_API int xring_vdsp_dmabuf_alloc(
     const char *heap_path,
     size_t req_bytes,
@@ -361,6 +402,16 @@ XRING_VDSP_API int xring_vdsp_dmabuf_alloc(
     int *out_dmabuf_fd,
     uint32_t *out_aligned_size,
     uint32_t *opt_eintr_retries);
+
+/* Extended DMA-BUF allocator preserving dual heap/dmabuf close diagnostics on rollback. */
+XRING_VDSP_API int xring_vdsp_dmabuf_alloc_ex(
+    const char *heap_path,
+    size_t req_bytes,
+    const xring_vdsp_dev_ops_t *ops,
+    int *out_dmabuf_fd,
+    uint32_t *out_aligned_size,
+    uint32_t *opt_eintr_retries,
+    xring_vdsp_dmabuf_alloc_diag_t *opt_diag);
 
 /*
  * Map an existing page-aligned DMA-BUF into the VDSP SMMU domain via
@@ -446,6 +497,8 @@ typedef struct {
     bool                       drain_completed;
     bool                       exception_active;
     uint32_t                   eintr_retries;
+    int                        cleanup_error_code;   /* preserved close/teardown errno separate from error_code */
+    char                       cleanup_stage[32];
     char                       stage[32];
 } xring_vdsp_handshake_report_t;
 
@@ -476,7 +529,7 @@ typedef struct {
     size_t                      out_cap;           /* 0 .. 64 MiB - 256 B */
     bool                        skip_handshake;    /* true -> skip initial 0x21->0x22 check */
     bool                        skip_exec;         /* true -> skip 0x41 run after 0x31 register */
-    bool                        skip_unload;       /* true -> skip 0x51 unload before close */
+    bool                        skip_unload;       /* true -> skip 0x51 unload; pil_map stays synchronized with PIL & defers to queue_release */
     bool                        skip_elf_precheck; /* false (default): enforce local 4-PHDR sram.bin precheck */
     bool                        has_kernel_args;   /* true -> send 20B LE {W,H,S,P0,P1} in 0x41 in_data (excl. seed) */
     uint32_t                    kernel_args[XRING_VDSP_PIL_KERNEL_ARGS_COUNT]; /* {width, height, stride, param0, param1} */
@@ -542,14 +595,73 @@ typedef struct {
     bool                       cancel_busy;
     bool                       drain_completed;
     bool                       unmap_deferred_to_release;
+    bool                       deferred_release_pending;
+    uint32_t                   deferred_pending_count;
     bool                       exception_active;
     uint32_t                   eintr_retries;
     uint32_t                   map_count;
     uint32_t                   unmap_count;
     uint32_t                   sync_count;
+    int                        cleanup_error_code;
+    char                       cleanup_stage[32];
     char                       stage[32];
     char                       detail[128];
 } xring_vdsp_pil_run_report_t;
+
+/* Query retained deferred/pending cleanup record count for a mock, POSIX, or custom ops backend. */
+XRING_VDSP_API uint32_t xring_vdsp_deferred_reclaim_count(
+    const xring_vdsp_dev_ops_t *ops);
+
+/*
+ * Explicitly retry all pending/deferred cleanup records owned by the given
+ * backend (failed xvp_fd closes, surviving CPU munmap calls, and owned DMA-BUF
+ * fd closes once both CPU and VDSP mappings are confirmed released).
+ * Records waiting on another live queue fd remain safely retained until the
+ * last queue fd closes. Returns 0 if every retryable cleanup step succeeded,
+ * or the first negative errno encountered while retrying.
+ */
+XRING_VDSP_API int xring_vdsp_retry_deferred_reclaim(
+    const xring_vdsp_dev_ops_t *ops,
+    uint32_t *opt_remaining);
+
+/* Snapshot of the process-wide POSIX multi-queue deferred reclamation coordinator. */
+typedef struct {
+    uint32_t open_queue_count;
+    uint32_t open_queue_capacity;
+    uint32_t open_queue_max_limit;
+    uint32_t deferred_count;
+    uint32_t deferred_capacity;
+    uint32_t pending_close_queue_count;
+    uint32_t deferred_reclaim_reserved;
+    uint32_t dmabuf_close_error_count;
+    int      last_dmabuf_close_error;
+} xring_vdsp_posix_qcoord_stats_t;
+
+/* Inspect current POSIX coordinator open-queue and deferred-cleanup table statistics. */
+XRING_VDSP_API void xring_vdsp_posix_qcoord_get_stats(
+    xring_vdsp_posix_qcoord_stats_t *out_stats);
+
+/*
+ * Configure an optional upper bound on simultaneously tracked POSIX queue fds.
+ * Passing 0 restores the default ceiling (65536). Fails with -EBUSY if the new
+ * limit is below the current open_queue_count, or -ERANGE if above 65536.
+ */
+XRING_VDSP_API int xring_vdsp_posix_qcoord_set_open_limit(uint32_t max_open_queues);
+
+/*
+ * Deterministic fault-injection and concurrency-interleaving hooks for offline
+ * coordinator testing. All callbacks default to NULL in production.
+ */
+typedef struct {
+    void *user_ctx;
+    void *(*realloc_fn)(void *ctx, void *ptr, size_t size);
+    void (*on_posix_drain_unlocked_fn)(void *ctx, size_t batch_count);
+    int (*posix_close_dmabuf_fn)(void *ctx, int fd);
+} xring_vdsp_coord_test_hooks_t;
+
+/* Install or reset (hooks == NULL) offline coordinator test hooks. */
+XRING_VDSP_API void xring_vdsp_coord_set_test_hooks(
+    const xring_vdsp_coord_test_hooks_t *hooks);
 
 /*
  * Execute a complete, SMMU-safe XRING O1 VDSP PIL lifecycle on /dev/xvp_queue:

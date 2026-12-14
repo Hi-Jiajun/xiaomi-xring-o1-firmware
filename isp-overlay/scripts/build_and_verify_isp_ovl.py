@@ -27,6 +27,20 @@ from pathlib import Path
 
 sys.dont_write_bytecode = True
 
+REPO_SCRIPTS_DIR = Path(__file__).resolve().parent.parent.parent / "scripts"
+if str(REPO_SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(REPO_SCRIPTS_DIR))
+
+from publish_staging import (  # noqa: E402
+    AtomicPublishRollbackError,
+    atomic_publish_dirs,
+    cleanup_staging_dir,
+    create_staging_dir,
+    validate_publish_target,
+    verify_dir_manifest_exact,
+    verify_stage_artifact_manifest,
+)
+
 FORBIDDEN_OBJ_UNDEF_SYMS = {
     "fchmod", "fchmodat", "chmod",
     "abort", "__assert_fail", "__assert_rtn",
@@ -646,9 +660,54 @@ def generate_examples_r1_r2(cli_bin: Path, presets_dir: Path, td: Path, out_dir:
     return reports
 
 
+def resolve_research_dir_ref(
+    out_dir: Path,
+    research_out_dir: Path | None,
+    research_rel: Path,
+) -> str:
+    """Return exact POSIX relative path from production out_dir to the research dir."""
+    base = Path(out_dir).resolve()
+    target = (
+        Path(research_out_dir).resolve()
+        if research_out_dir is not None
+        else (base / research_rel).resolve()
+    )
+    return Path(os.path.relpath(str(target), str(base))).as_posix()
+
+
+def publish_isp_outputs(
+    staging_dir: Path,
+    out_dir: Path,
+    staging_research: Path | None = None,
+    research_out_dir: Path | None = None,
+    *,
+    allow_non_atomic_fallback: bool = False,
+    rename_exchange_fn=None,
+    rmtree_fn=None,
+    warning_stream=None,
+) -> list[str]:
+    """Transactionally publish production out_dir and optional external research_out_dir."""
+    pairs: list[tuple[Path, Path]] = [(staging_dir, out_dir)]
+    if staging_research is not None or research_out_dir is not None:
+        if staging_research is None or research_out_dir is None:
+            raise ValueError("staging_research and research_out_dir must both be provided or both None")
+        pairs.append((staging_research, research_out_dir))
+    return atomic_publish_dirs(
+        pairs,
+        allow_non_atomic_fallback=allow_non_atomic_fallback,
+        rename_exchange_fn=rename_exchange_fn,
+        rmtree_fn=rmtree_fn,
+        warning_stream=warning_stream,
+    )
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Run L1+L2+L3 verification pipeline for isp-overlay (F-3).")
     ap.add_argument("--out-dir", required=True, help="Output directory (NVMe, outside git repo).")
+    ap.add_argument(
+        "--research-out-dir",
+        help="Isolated research output dir for r82_stub (default: <out-dir>/research-only/r82_stub).",
+    )
     ap.add_argument("--work-dir", help="NVMe scratch dir (default: <repo>/.build_tmp/f3_verify).")
     ap.add_argument("--tsan-runs", type=int, default=5, help="Extra TSan stress runs (default: 5).")
     ap.add_argument("--jobs", type=int, default=4, help="Max parallel build workers (default: 4).")
@@ -661,7 +720,7 @@ def main() -> int:
 
     mod_dir = Path(__file__).resolve().parent.parent
     repo_root = mod_dir.parent
-    out_dir = Path(args.out_dir).resolve()
+    out_dir = validate_publish_target(Path(args.out_dir))
     work_base = (
         Path(args.work_dir).resolve()
         if args.work_dir
@@ -672,7 +731,23 @@ def main() -> int:
         if ps == "/tmp" or ps.startswith("/tmp/") or ps == "/dev/shm" or ps.startswith("/dev/shm/"):
             raise SystemExit("Refusing RAM-backed /tmp or /dev/shm; use NVMe scratch.")
 
-    out_dir.mkdir(parents=True, exist_ok=True)
+    research_out_dir: Path | None = None
+    research_rel = Path("research-only/r82_stub")
+    if args.research_out_dir:
+        cand = validate_publish_target(Path(args.research_out_dir))
+        if cand == out_dir:
+            raise SystemExit("--research-out-dir must be isolated from production --out-dir.")
+        try:
+            out_dir.relative_to(cand)
+            raise SystemExit("--research-out-dir must not contain production --out-dir.")
+        except ValueError:
+            pass
+        try:
+            research_rel = cand.relative_to(out_dir)
+        except ValueError:
+            research_out_dir = cand
+            research_rel = Path("research-only/r82_stub")
+
     work_base.mkdir(parents=True, exist_ok=True)
 
     llvm_root, musl_inc_flags, libc_so, builtins = resolve_ohos_toolchain(args)
@@ -685,7 +760,13 @@ def main() -> int:
     )
 
     td = Path(tempfile.mkdtemp(prefix="isp_gate_", dir=str(work_base)))
+    staging_dir: Path | None = None
+    staging_research: Path | None = None
     try:
+        staging_dir = create_staging_dir(out_dir)
+        if research_out_dir is not None:
+            staging_research = create_staging_dir(research_out_dir)
+
         # L2a: Repo-wide hygiene + DCO + negative mutation self-test
         hygiene_out = run_cmd(
             [
@@ -704,12 +785,15 @@ def main() -> int:
 
         # L1: Host 5-mode unit suite + 5x TSan stress + 20,000-round fuzz + Makefile
         l1_results, l1_log = run_l1_host_suite(repo_root, td, args.tsan_runs, args.jobs)
-        (out_dir / "L1-host-5mode-fortify3.log").write_text(l1_log, encoding="utf-8")
+        (staging_dir / "L1-host-5mode-fortify3.log").write_text(l1_log, encoding="utf-8")
 
-        # L2b: Dual-pass deterministic R1 == R2 cross-build (2 parallel rounds)
+        # L2b: Dual-pass deterministic R1 == R2 cross-build (2 parallel rounds, unequal paths)
         with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
             f1 = ex.submit(build_targets_round, repo_root, td / "r1", llvm_root, musl_inc_flags, libc_so, builtins)
-            f2 = ex.submit(build_targets_round, repo_root, td / "r2", llvm_root, musl_inc_flags, libc_so, builtins)
+            f2 = ex.submit(
+                build_targets_round, repo_root, td / "r2_unequal_repro_path",
+                llvm_root, musl_inc_flags, libc_so, builtins,
+            )
             r1 = f1.result()
             r2 = f2.result()
 
@@ -739,7 +823,7 @@ def main() -> int:
             h1, h2 = sha256_file(p1), sha256_file(p2)
             if h1 != h2:
                 raise AssertionError(f"Clean R1 != R2 for {name}: {h1} vs {h2}")
-            dst = out_dir / name
+            dst = staging_dir / name
             shutil.copy2(p2, dst)
             os.chmod(dst, 0o755 if kind in {"exec", "shared"} else 0o644)
             if kind == "archive":
@@ -754,60 +838,156 @@ def main() -> int:
             sha_lines.append(f"{rep['sha256']}  {name}")
             l2_lines.append(json.dumps(rep, indent=2))
 
-        # L2c: Isolated Cortex-R82 research stub ELFCLASS64 (Clean R1 == R2)
-        stub_out_dir = out_dir / "r82_stub"
+        # L2c: Isolated Cortex-R82 research stub ELFCLASS64 (Clean R1 == R2).
+        # Output is strictly isolated into a dedicated research directory with its own
+        # RESEARCH-MANIFEST.json and SHA256SUMS.research, and EXCLUDED from production SHA256SUMS.
+        stub_stage_dir = staging_research if staging_research is not None else (staging_dir / research_rel)
         stub_out = run_cmd(
             [
                 sys.executable, "-B", mod_dir / "r82_stub/build_r82_stub.py",
-                "--out-dir", stub_out_dir,
-                "--cli", out_dir / "xring-isp-ovl-ctl-linux-x86_64",
+                "--out-dir", stub_stage_dir,
+                "--cli", staging_dir / "xring-isp-ovl-ctl-linux-x86_64",
                 "--llvm-root", llvm_root,
                 "--work-dir", td / "stub_work",
             ],
             env=det_env(td / "env_stub"),
         )
         stub_report = json.loads(stub_out)
-        sha_lines.append(f"{stub_report['sha256']}  r82_stub/{stub_report['artifact']}")
-        l2_lines.append("\n=== L2 ISOLATED CORTEX-R82 RESEARCH STUB (R1 == R2) ===")
+        if not stub_report.get("passed"):
+            raise RuntimeError(f"Cortex-R82 stub build failed:\n{stub_out}")
+        stub_manifest_path = stub_stage_dir / "RESEARCH-MANIFEST.json"
+        stub_manifest_sha256 = stub_report["research_manifest_sha256"]
+        stub_manifest = verify_stage_artifact_manifest(
+            stub_manifest_path,
+            stub_stage_dir,
+            expected_manifest_sha256=stub_manifest_sha256,
+            allowed_unhashed={"RESEARCH-MANIFEST.json", "SHA256SUMS.research"},
+            label="isp_l2_research_manifest",
+        )
+        if stub_manifest.get("sha256") != stub_report.get("sha256") or (
+            stub_manifest.get("artifact") != stub_report.get("artifact")
+        ):
+            raise RuntimeError("RESEARCH-MANIFEST.json disagrees with build_r82_stub stdout report")
+        run_cmd(
+            ["sha256sum", "-c", "--quiet", "SHA256SUMS.research"],
+            env=det_env(td / "env_r82_sha"),
+            cwd=stub_stage_dir,
+        )
+        l2_lines.append("\n=== L2 ISOLATED CORTEX-R82 RESEARCH STUB (EXCLUDED FROM PRODUCTION MANIFEST) ===")
         l2_lines.append(stub_out.strip())
 
         # L2d: Deterministic example XISO & SetColorCube artifacts (R1 == R2)
         ex_reports = generate_examples_r1_r2(
-            out_dir / "xring-isp-ovl-ctl-linux-x86_64",
+            staging_dir / "xring-isp-ovl-ctl-linux-x86_64",
             mod_dir / "presets",
             td,
-            out_dir,
+            staging_dir,
         )
         l2_lines.append("\n=== L2 DETERMINISTIC EXAMPLE XISO / COLORCUBE ARTIFACTS ===")
         for fname, erep in ex_reports.items():
             sha_lines.append(f"{erep['sha256']}  {fname}")
             l2_lines.append(json.dumps(erep, indent=2))
 
-        (out_dir / "SHA256SUMS").write_text("\n".join(sha_lines) + "\n", encoding="utf-8")
-        run_cmd(["sha256sum", "-c", "--quiet", "SHA256SUMS"], env=det_env(td / "env_sha"), cwd=out_dir)
-        l2_lines.append(f"\nLC_ALL=C sha256sum -c --quiet SHA256SUMS: PASS ({len(sha_lines)}/{len(sha_lines)})")
-        (out_dir / "L2-build-elf-hygiene.log").write_text("\n".join(l2_lines) + "\n", encoding="utf-8")
+        # Enforce hard separation: zero r82/stub/research entries may appear in production SHA256SUMS
+        if any(("r82" in ln.lower() or "stub" in ln.lower() or "research" in ln.lower()) for ln in sha_lines):
+            raise RuntimeError(f"Research artifact leaked into production SHA256SUMS: {sha_lines}")
 
-        # L3: Static, dynamic .so, and ASan CLI E2E golden replay
-        extra_l3: list[str | Path] = ["--stub-elf", stub_out_dir / stub_report["artifact"]]
+        prod_files: dict[str, str] = {}
+        for ln in sha_lines:
+            digest, rel = ln.split("  ", 1)
+            prod_files[rel] = digest
+
+        (staging_dir / "SHA256SUMS").write_text("\n".join(sha_lines) + "\n", encoding="utf-8")
+        run_cmd(["sha256sum", "-c", "--quiet", "SHA256SUMS"], env=det_env(td / "env_sha"), cwd=staging_dir)
+        l2_lines.append(f"\nLC_ALL=C sha256sum -c --quiet SHA256SUMS: PASS ({len(sha_lines)}/{len(sha_lines)}, production-only)")
+        (staging_dir / "L2-build-elf-hygiene.log").write_text("\n".join(l2_lines) + "\n", encoding="utf-8")
+
+        research_dir_ref = resolve_research_dir_ref(out_dir, research_out_dir, research_rel)
+        nested_excl = {research_rel.as_posix()} if staging_research is None else set()
+        prod_manifest = {
+            "schema_version": 1,
+            "passed": True,
+            "station": "F-3",
+            "classification": "PRODUCTION_FORMAL_DELIVERY",
+            "r82_stub_excluded_from_production_manifest": True,
+            "sha256sums_file": "SHA256SUMS",
+            "sha256sums_count": len(sha_lines),
+            "production_elf_artifacts": sorted(reports.keys()),
+            "production_example_artifacts": sorted(ex_reports.keys()),
+            "files": prod_files,
+            "isolated_research_subdir": research_dir_ref,
+            "isolated_research_manifest": f"{research_dir_ref}/RESEARCH-MANIFEST.json",
+            "isolated_research_sha256sums": f"{research_dir_ref}/SHA256SUMS.research",
+            "isolated_research_manifest_sha256": stub_manifest_sha256,
+        }
+        prod_manifest_path = staging_dir / "PRODUCTION-MANIFEST.json"
+        prod_manifest_path.write_text(
+            json.dumps(prod_manifest, indent=2) + "\n", encoding="utf-8"
+        )
+        prod_manifest_sha256 = sha256_file(prod_manifest_path)
+
+        staging_unhashed_pre_l3 = {
+            "PRODUCTION-MANIFEST.json",
+            "SHA256SUMS",
+            "L1-host-5mode-fortify3.log",
+            "L2-build-elf-hygiene.log",
+        }
+        verify_stage_artifact_manifest(
+            prod_manifest_path,
+            staging_dir,
+            expected_manifest_sha256=prod_manifest_sha256,
+            allowed_unhashed=staging_unhashed_pre_l3,
+            excluded_prefixes=nested_excl,
+            label="isp_pre_l3_prod_manifest",
+        )
+
+        # L3: Static, dynamic .so, and ASan CLI E2E golden replay strictly consuming current-round manifests
+        extra_l3: list[str | Path] = [
+            "--stub-elf", stub_stage_dir / stub_report["artifact"],
+            "--stub-manifest", stub_manifest_path,
+            "--expected-stub-manifest-sha256", stub_manifest_sha256,
+            "--artifacts-dir", staging_dir,
+            "--prod-manifest", prod_manifest_path,
+            "--expected-prod-manifest-sha256", prod_manifest_sha256,
+        ]
+        if staging_research is None:
+            extra_l3.extend(["--nested-research-rel", research_rel.as_posix()])
         if args.stock_isp_fw:
             extra_l3.extend(["--stock-isp-fw", args.stock_isp_fw])
+
+        l3_prod_work = td / "l3_prod"
+        l3_prod_work.mkdir(parents=True, exist_ok=True)
+        sentinel_file = l3_prod_work / "KEEP_SENTINEL.txt"
+        sentinel_nested = l3_prod_work / "keep_nested" / "inner.txt"
+        sentinel_nested.parent.mkdir(parents=True, exist_ok=True)
+        sentinel_file.write_bytes(b"isp-workdir-sentinel-must-survive\n")
+        sentinel_nested.write_bytes(b"isp-nested-sentinel-must-survive\n")
+        sentinel_stat_before = (sentinel_file.stat().st_dev, sentinel_file.stat().st_ino)
 
         l3_prod = run_cmd(
             [
                 sys.executable, "-B", mod_dir / "tests/test_isp_ovl_l3_e2e.py",
-                "--bin", out_dir / "xring-isp-ovl-ctl-linux-x86_64",
-                "--work-dir", td / "l3_prod",
+                "--bin", staging_dir / "xring-isp-ovl-ctl-linux-x86_64",
+                "--work-dir", l3_prod_work,
                 *extra_l3,
             ],
             env=det_env(td / "env_l3_prod"),
         )
         if "ISP_OVL_L3_E2E_ALL_PASS" not in l3_prod:
             raise RuntimeError(f"L3 static prod failed:\n{l3_prod}")
+        if (
+            not sentinel_file.is_file()
+            or sentinel_file.read_bytes() != b"isp-workdir-sentinel-must-survive\n"
+            or (sentinel_file.stat().st_dev, sentinel_file.stat().st_ino) != sentinel_stat_before
+            or not sentinel_nested.is_file()
+            or sentinel_nested.read_bytes() != b"isp-nested-sentinel-must-survive\n"
+            or list(l3_prod_work.glob("isp_l3_*"))
+        ):
+            raise RuntimeError("L3 static prod violated --work-dir sentinel preservation or leaked temp subdir")
 
         dyn_dir = td / "l3_dyn_lib"
         dyn_dir.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(out_dir / "libxring_isp_ovl-linux-x86_64.so", dyn_dir / "libxring_isp_ovl.so.1")
+        shutil.copy2(staging_dir / "libxring_isp_ovl-linux-x86_64.so", dyn_dir / "libxring_isp_ovl.so.1")
         dyn_cli = dyn_dir / "xring-isp-ovl-ctl-dyn"
         run_cmd(
             [
@@ -819,18 +999,28 @@ def main() -> int:
             ],
             env=det_env(td / "env_l3_dyn_bld"),
         )
+        l3_dyn_work = td / "l3_dyn_run"
+        l3_dyn_work.mkdir(parents=True, exist_ok=True)
+        dyn_sentinel = l3_dyn_work / "KEEP_OPT_O.txt"
+        dyn_sentinel.write_bytes(b"isp-opt-o-sentinel\n")
         l3_dyn = run_cmd(
             [
-                sys.executable, "-B", mod_dir / "tests/test_isp_ovl_l3_e2e.py",
+                sys.executable, "-O", "-B", mod_dir / "tests/test_isp_ovl_l3_e2e.py",
                 "--bin", dyn_cli,
                 "--ld-library-path", str(dyn_dir),
-                "--work-dir", td / "l3_dyn_run",
+                "--work-dir", l3_dyn_work,
                 *extra_l3,
             ],
             env=det_env(td / "env_l3_dyn_run"),
         )
         if "ISP_OVL_L3_E2E_ALL_PASS" not in l3_dyn:
-            raise RuntimeError(f"L3 dynamic .so failed:\n{l3_dyn}")
+            raise RuntimeError(f"L3 dynamic .so (-O) failed:\n{l3_dyn}")
+        if (
+            not dyn_sentinel.is_file()
+            or dyn_sentinel.read_bytes() != b"isp-opt-o-sentinel\n"
+            or list(l3_dyn_work.glob("isp_l3_*"))
+        ):
+            raise RuntimeError("L3 dynamic .so (-O) violated --work-dir sentinel preservation")
 
         asan_cli = td / "l1_asan_ubsan_lsan/xring-isp-ovl-ctl_asan_ubsan_lsan"
         l3_asan = run_cmd(
@@ -857,7 +1047,7 @@ def main() -> int:
             + l3_asan.strip()
             + "\n"
         )
-        (out_dir / "L3-e2e-golden-replay.log").write_text(l3_log, encoding="utf-8")
+        (staging_dir / "L3-e2e-golden-replay.log").write_text(l3_log, encoding="utf-8")
 
         stock_m = re.search(r"stock_ro_checked=(\d+)", l3_prod)
         stock_count = int(stock_m.group(1)) if stock_m else 0
@@ -866,25 +1056,77 @@ def main() -> int:
             "passed": True,
             "station": "F-3",
             "license": "Apache-2.0 OR MIT",
+            "atomic_staged_publish": True,
+            "strict_current_round_manifest": True,
+            "prod_manifest_sha256": prod_manifest_sha256,
             "l1_host_modes": list(l1_results.keys()),
             "l1_tsan_stress_runs": args.tsan_runs,
             "l1_fuzz_rounds": 20000,
             "l2_hygiene": hygiene_report,
             "l2_elf_artifacts": reports,
-            "l2_r82_stub": stub_report,
             "l2_example_artifacts": ex_reports,
+            "production_sha256sums_count": len(sha_lines),
             "sha256sums_count": len(sha_lines),
+            "r82_stub_excluded_from_production_manifest": True,
+            "isolated_research_r82_stub": {
+                "subdir": research_dir_ref,
+                "manifest": f"{research_dir_ref}/RESEARCH-MANIFEST.json",
+                "manifest_sha256": stub_manifest_sha256,
+                "sha256sums": f"{research_dir_ref}/SHA256SUMS.research",
+                "report": stub_report,
+            },
             "l3_prod_static_passed": True,
             "l3_prod_shared_passed": True,
             "l3_asan_passed": True,
             "l3_stock_ro_checked": stock_count,
         }
-        (out_dir / "build-gate-report.json").write_text(
+        (staging_dir / "build-gate-report.json").write_text(
             json.dumps(summary, indent=2) + "\n", encoding="utf-8"
         )
+
+        # Final pre-publish closure verification on BOTH production and research staging dirs
+        verify_dir_manifest_exact(
+            staging_dir,
+            prod_files,
+            allowed_unhashed={
+                *staging_unhashed_pre_l3,
+                "L3-e2e-golden-replay.log",
+                "build-gate-report.json",
+            },
+            excluded_prefixes=nested_excl,
+            label="isp_pre_publish_prod_closure",
+        )
+        verify_stage_artifact_manifest(
+            stub_manifest_path,
+            stub_stage_dir,
+            expected_manifest_sha256=stub_manifest_sha256,
+            allowed_unhashed={"RESEARCH-MANIFEST.json", "SHA256SUMS.research"},
+            label="isp_pre_publish_research_closure",
+        )
+
+        # Atomic transactional publish ONLY after 100% of L1 + L2 + L3 gates succeed
+        try:
+            publish_isp_outputs(staging_dir, out_dir, staging_research, research_out_dir)
+        except AtomicPublishRollbackError:
+            staging_dir = None
+            staging_research = None
+            raise
+        staging_dir = None
+        staging_research = None
+
+        resolved_res_manifest = (out_dir / prod_manifest["isolated_research_manifest"]).resolve()
+        resolved_res_sha = (out_dir / prod_manifest["isolated_research_sha256sums"]).resolve()
+        if not resolved_res_manifest.is_file() or not resolved_res_sha.is_file():
+            raise RuntimeError(
+                f"Published production manifest research references did not resolve: "
+                f"{resolved_res_manifest}, {resolved_res_sha}"
+            )
+
         print(json.dumps(summary, indent=2))
         return 0
     finally:
+        cleanup_staging_dir(staging_research)
+        cleanup_staging_dir(staging_dir)
         if td.exists():
             shutil.rmtree(td)
 

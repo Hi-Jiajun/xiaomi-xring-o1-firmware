@@ -36,9 +36,11 @@
 #define ELF_SHN_XINDEX    0xFFFFu
 #define ELF_DT_NULL       0u
 #define ELF_DT_NEEDED     1u
+#define ELF_DT_STRTAB     5u
 #define ELF_DT_RELA       7u
 #define ELF_DT_RELASZ     8u
 #define ELF_DT_RELAENT    9u
+#define ELF_DT_STRSZ      10u
 #define ELF_DT_INIT       12u
 #define ELF_DT_FINI       13u
 #define ELF_DT_TEXTREL    22u
@@ -46,6 +48,13 @@
 #define ELF_DF_TEXTREL    0x4u
 #define ELF_DT_XTENSA_GOT_LOC_OFF 0x70000000u
 #define ELF_DT_XTENSA_GOT_LOC_SZ  0x70000001u
+#define ELF_R_XTENSA_NONE         0u
+#define ELF_R_XTENSA_RELATIVE     5u
+#define ELF_R_XTENSA_SLOT0_OP     20u
+#define ELF_R_XTENSA_SLOT0_ALT    35u
+#define ELF_XTENSA_ENTRY_OPCODE   0x36u
+#define ELF_XTENSA_CONST16_OP0    0x04u
+#define ELF_XTENSA_MAX_PENDING_ALT 64u
 #define ELF_VALID_AUDIT_FLAGS (XRING_VDSP_ELF_ALLOW_XTENSA_LEGACY_WX | \
                                XRING_VDSP_ELF_REQUIRE_XTENSA_SRAM_XTLIB)
 
@@ -257,6 +266,8 @@ XRING_VDSP_API int xring_vdsp_elf_check_sram_xtlib_compat(
     uint64_t dyn_off, dyn_sz, off;
     bool has_init = false, has_fini = false, has_rela = false, has_relasz = false;
     bool has_relaent = false, has_got_off = false, has_got_sz = false;
+    bool has_strtab = false, has_strsz = false, has_flags = false;
+    bool found_dt_null = false;
     uint32_t dt_init = 0u, dt_fini = 0u, dt_rela = 0u, dt_relasz = 0u, dt_relaent = 0u;
     uint32_t dt_got_off = 0u, dt_got_sz = 0u;
     uint64_t worst_code, worst_data, half_need, total_need;
@@ -368,8 +379,14 @@ XRING_VDSP_API int xring_vdsp_elf_check_sram_xtlib_compat(
         if (out_info) *out_info = info;
         return -EOVERFLOW;
     }
-    if (eentry < ph_vaddr[0] || (uint64_t)eentry >= (uint64_t)ph_vaddr[0] + (uint64_t)ph_filesz[0]) {
+    if (eentry < ph_vaddr[0] ||
+        (uint64_t)eentry - (uint64_t)ph_vaddr[0] + 3u > (uint64_t)ph_filesz[0]) {
         copy_err_str(err_buf, err_cap, "sram xtlib: e_entry outside PH[0] code segment");
+        if (out_info) *out_info = info;
+        return -EPROTO;
+    }
+    if (elf_data[(size_t)ph_off[0] + (size_t)(eentry - ph_vaddr[0])] != ELF_XTENSA_ENTRY_OPCODE) {
+        copy_err_str(err_buf, err_cap, "sram xtlib: e_entry does not start with Xtensa entry opcode");
         if (out_info) *out_info = info;
         return -EPROTO;
     }
@@ -426,14 +443,16 @@ XRING_VDSP_API int xring_vdsp_elf_check_sram_xtlib_compat(
         }
     }
 
-    /* Parse PH[3] PT_DYNAMIC entries required by xtlib_get_dyn_info(). */
+    /* Parse PH[3] PT_DYNAMIC entries required by xtlib_get_dyn_info() (P1-06 strict contract). */
     dyn_off = (uint64_t)ph_off[3];
     dyn_sz  = (uint64_t)ph_filesz[3];
     for (off = 0u; off + 8u <= dyn_sz; off += 8u) {
         uint32_t tag = rd_le32(elf_data + (size_t)(dyn_off + off));
         uint32_t val = rd_le32(elf_data + (size_t)(dyn_off + off + 4u));
-        if (tag == ELF_DT_NULL)
+        if (tag == ELF_DT_NULL) {
+            found_dt_null = true;
             break;
+        }
         if (tag == ELF_DT_TEXTREL || (tag == ELF_DT_FLAGS && (val & ELF_DF_TEXTREL) != 0u)) {
             copy_err_str(err_buf, err_cap, "sram xtlib: DT_TEXTREL/DF_TEXTREL forbidden");
             if (out_info) *out_info = info;
@@ -445,17 +464,85 @@ XRING_VDSP_API int xring_vdsp_elf_check_sram_xtlib_compat(
             return -EPERM;
         }
         switch (tag) {
-        case ELF_DT_INIT:               has_init = true;    dt_init = val;    break;
-        case ELF_DT_FINI:               has_fini = true;    dt_fini = val;    break;
-        case ELF_DT_RELA:               has_rela = true;    dt_rela = val;    break;
-        case ELF_DT_RELASZ:             has_relasz = true;  dt_relasz = val;  break;
-        case ELF_DT_RELAENT:            has_relaent = true; dt_relaent = val; break;
-        case ELF_DT_XTENSA_GOT_LOC_OFF: has_got_off = true; dt_got_off = val; break;
-        case ELF_DT_XTENSA_GOT_LOC_SZ:  has_got_sz = true;  dt_got_sz = val;  break;
+        case ELF_DT_INIT:
+            if (has_init) {
+                copy_err_str(err_buf, err_cap, "sram xtlib: duplicate DT_INIT tag");
+                if (out_info) *out_info = info;
+                return -EBADMSG;
+            }
+            has_init = true; dt_init = val; break;
+        case ELF_DT_FINI:
+            if (has_fini) {
+                copy_err_str(err_buf, err_cap, "sram xtlib: duplicate DT_FINI tag");
+                if (out_info) *out_info = info;
+                return -EBADMSG;
+            }
+            has_fini = true; dt_fini = val; break;
+        case ELF_DT_RELA:
+            if (has_rela) {
+                copy_err_str(err_buf, err_cap, "sram xtlib: duplicate DT_RELA tag");
+                if (out_info) *out_info = info;
+                return -EBADMSG;
+            }
+            has_rela = true; dt_rela = val; break;
+        case ELF_DT_RELASZ:
+            if (has_relasz) {
+                copy_err_str(err_buf, err_cap, "sram xtlib: duplicate DT_RELASZ tag");
+                if (out_info) *out_info = info;
+                return -EBADMSG;
+            }
+            has_relasz = true; dt_relasz = val; break;
+        case ELF_DT_RELAENT:
+            if (has_relaent) {
+                copy_err_str(err_buf, err_cap, "sram xtlib: duplicate DT_RELAENT tag");
+                if (out_info) *out_info = info;
+                return -EBADMSG;
+            }
+            has_relaent = true; dt_relaent = val; break;
+        case ELF_DT_XTENSA_GOT_LOC_OFF:
+            if (has_got_off) {
+                copy_err_str(err_buf, err_cap, "sram xtlib: duplicate DT_XTENSA_GOT_LOC_OFF tag");
+                if (out_info) *out_info = info;
+                return -EBADMSG;
+            }
+            has_got_off = true; dt_got_off = val; break;
+        case ELF_DT_XTENSA_GOT_LOC_SZ:
+            if (has_got_sz) {
+                copy_err_str(err_buf, err_cap, "sram xtlib: duplicate DT_XTENSA_GOT_LOC_SZ tag");
+                if (out_info) *out_info = info;
+                return -EBADMSG;
+            }
+            has_got_sz = true; dt_got_sz = val; break;
+        case ELF_DT_STRTAB:
+            if (has_strtab) {
+                copy_err_str(err_buf, err_cap, "sram xtlib: duplicate DT_STRTAB tag");
+                if (out_info) *out_info = info;
+                return -EBADMSG;
+            }
+            has_strtab = true; break;
+        case ELF_DT_STRSZ:
+            if (has_strsz) {
+                copy_err_str(err_buf, err_cap, "sram xtlib: duplicate DT_STRSZ tag");
+                if (out_info) *out_info = info;
+                return -EBADMSG;
+            }
+            has_strsz = true; break;
+        case ELF_DT_FLAGS:
+            if (has_flags) {
+                copy_err_str(err_buf, err_cap, "sram xtlib: duplicate DT_FLAGS tag");
+                if (out_info) *out_info = info;
+                return -EBADMSG;
+            }
+            has_flags = true; break;
         default: break;
         }
     }
 
+    if (!found_dt_null) {
+        copy_err_str(err_buf, err_cap, "sram xtlib: PT_DYNAMIC missing DT_NULL terminator");
+        if (out_info) *out_info = info;
+        return -EBADMSG;
+    }
     if (!has_init || !has_fini || !has_rela || !has_relasz ||
         !has_relaent || !has_got_off || !has_got_sz || dt_relaent != 12u) {
         copy_err_str(err_buf, err_cap, "sram xtlib: missing required DT_INIT/FINI/RELA/XTENSA_GOT_LOC tags");
@@ -463,7 +550,7 @@ XRING_VDSP_API int xring_vdsp_elf_check_sram_xtlib_compat(
         return -EPROTO;
     }
     if (dt_got_sz != 0u) {
-        if ((dt_got_sz % 8u) != 0u ||
+        if ((dt_got_sz % 8u) != 0u || (dt_got_off & 3u) != 0u ||
             (uint64_t)dt_got_off < (uint64_t)ph_vaddr[2] ||
             (uint64_t)dt_got_off - (uint64_t)ph_vaddr[2] > (uint64_t)ph_filesz[2] ||
             (uint64_t)dt_got_sz > (uint64_t)ph_filesz[2] - ((uint64_t)dt_got_off - (uint64_t)ph_vaddr[2])) {
@@ -471,10 +558,26 @@ XRING_VDSP_API int xring_vdsp_elf_check_sram_xtlib_compat(
             if (out_info) *out_info = info;
             return -EPROTO;
         }
+        if (ranges_overlap_u64((uint64_t)dt_got_off,
+                               (uint64_t)dt_got_off + (uint64_t)dt_got_sz - 1u,
+                               (uint64_t)ph_vaddr[3],
+                               (uint64_t)ph_vaddr[3] + (uint64_t)ph_filesz[3] - 1u)) {
+            copy_err_str(err_buf, err_cap, "sram xtlib: DT_XTENSA_GOT_LOC overlaps PT_DYNAMIC");
+            if (out_info) *out_info = info;
+            return -EPROTO;
+        }
     }
-    if (dt_init < ph_vaddr[0] || (uint64_t)dt_init >= (uint64_t)ph_vaddr[0] + (uint64_t)ph_filesz[0] ||
-        dt_fini < ph_vaddr[0] || (uint64_t)dt_fini >= (uint64_t)ph_vaddr[0] + (uint64_t)ph_filesz[0]) {
+    if (dt_init < ph_vaddr[0] ||
+        (uint64_t)dt_init - (uint64_t)ph_vaddr[0] + 3u > (uint64_t)ph_filesz[0] ||
+        dt_fini < ph_vaddr[0] ||
+        (uint64_t)dt_fini - (uint64_t)ph_vaddr[0] + 3u > (uint64_t)ph_filesz[0]) {
         copy_err_str(err_buf, err_cap, "sram xtlib: DT_INIT or DT_FINI outside PH[0] code segment");
+        if (out_info) *out_info = info;
+        return -EPROTO;
+    }
+    if (elf_data[(size_t)ph_off[0] + (size_t)(dt_init - ph_vaddr[0])] != ELF_XTENSA_ENTRY_OPCODE ||
+        elf_data[(size_t)ph_off[0] + (size_t)(dt_fini - ph_vaddr[0])] != ELF_XTENSA_ENTRY_OPCODE) {
+        copy_err_str(err_buf, err_cap, "sram xtlib: DT_INIT or DT_FINI missing Xtensa entry opcode");
         if (out_info) *out_info = info;
         return -EPROTO;
     }
@@ -484,12 +587,155 @@ XRING_VDSP_API int xring_vdsp_elf_check_sram_xtlib_compat(
         return -EBADMSG;
     }
     if (dt_relasz > 0u) {
+        uint64_t rela_foff;
+        uint32_t rela_cnt, ri;
+        uint32_t pending_alt[16][ELF_XTENSA_MAX_PENDING_ALT];
+        uint32_t pending_head[16];
+        uint32_t pending_cnt[16];
+
+        if ((dt_rela & 3u) != 0u) {
+            copy_err_str(err_buf, err_cap, "sram xtlib: DT_RELA not 4-byte aligned");
+            if (out_info) *out_info = info;
+            return -EBADMSG;
+        }
         if ((uint64_t)dt_rela < (uint64_t)ph_vaddr[2] ||
             (uint64_t)dt_rela - (uint64_t)ph_vaddr[2] > (uint64_t)ph_filesz[2] ||
             (uint64_t)dt_relasz > (uint64_t)ph_filesz[2] - ((uint64_t)dt_rela - (uint64_t)ph_vaddr[2])) {
             copy_err_str(err_buf, err_cap, "sram xtlib: DT_RELA range outside PH[2] metadata segment");
             if (out_info) *out_info = info;
             return -EPROTO;
+        }
+        if (ranges_overlap_u64((uint64_t)dt_rela,
+                               (uint64_t)dt_rela + (uint64_t)dt_relasz - 1u,
+                               (uint64_t)ph_vaddr[3],
+                               (uint64_t)ph_vaddr[3] + (uint64_t)ph_filesz[3] - 1u)) {
+            copy_err_str(err_buf, err_cap, "sram xtlib: DT_RELA overlaps PT_DYNAMIC");
+            if (out_info) *out_info = info;
+            return -EPROTO;
+        }
+        rela_foff = (uint64_t)ph_off[2] + ((uint64_t)dt_rela - (uint64_t)ph_vaddr[2]);
+        if (rela_foff > (uint64_t)elf_len || (uint64_t)dt_relasz > (uint64_t)elf_len - rela_foff) {
+            copy_err_str(err_buf, err_cap, "sram xtlib: DT_RELA file range exceeds ELF size");
+            if (out_info) *out_info = info;
+            return -EBADMSG;
+        }
+
+        /* P1-06: Validate every Elf32_Rela entry (type, sym==0, offset bounds, target segment). */
+        memset(pending_alt, 0, sizeof(pending_alt));
+        memset(pending_head, 0, sizeof(pending_head));
+        memset(pending_cnt, 0, sizeof(pending_cnt));
+        rela_cnt = dt_relasz / 12u;
+        for (ri = 0u; ri < rela_cnt; ++ri) {
+            const uint8_t *ent = elf_data + (size_t)(rela_foff + (uint64_t)ri * 12u);
+            uint32_t r_off  = rd_le32(ent + 0u);
+            uint32_t r_info = rd_le32(ent + 4u);
+            uint32_t r_add  = rd_le32(ent + 8u);
+            uint32_t r_type = r_info & 0xFFu;
+            uint32_t r_sym  = r_info >> 8;
+
+            if (r_sym != 0u) {
+                copy_err_str(err_buf, err_cap, "sram xtlib: relocation with non-zero symbol index forbidden");
+                if (out_info) *out_info = info;
+                return -EPROTO;
+            }
+            if (r_type == ELF_R_XTENSA_SLOT0_ALT || r_type == ELF_R_XTENSA_SLOT0_OP) {
+                uint64_t rel_off;
+                uint8_t b0;
+                uint32_t reg;
+                bool tgt_in_text, tgt_in_data;
+
+                if (r_off < ph_vaddr[0] ||
+                    (uint64_t)r_off - (uint64_t)ph_vaddr[0] + 3u > (uint64_t)ph_filesz[0]) {
+                    copy_err_str(err_buf, err_cap, "sram xtlib: CONST16 relocation offset outside PH[0] code");
+                    if (out_info) *out_info = info;
+                    return -EPROTO;
+                }
+                rel_off = (uint64_t)r_off - (uint64_t)ph_vaddr[0];
+                b0 = elf_data[(size_t)ph_off[0] + (size_t)rel_off];
+                if ((b0 & 0x0Fu) != ELF_XTENSA_CONST16_OP0) {
+                    copy_err_str(err_buf, err_cap, "sram xtlib: SLOT0 reloc does not target CONST16 instruction");
+                    if (out_info) *out_info = info;
+                    return -EPROTO;
+                }
+                /* B4 (P1-06): Enforce strict half-open target bounds [base, base + size). */
+                tgt_in_text = ((uint64_t)r_add >= (uint64_t)ph_vaddr[0] &&
+                               (uint64_t)r_add < (uint64_t)ph_vaddr[0] + (uint64_t)ph_filesz[0]);
+                tgt_in_data = ((uint64_t)r_add >= (uint64_t)ph_vaddr[1] &&
+                               (uint64_t)r_add < (uint64_t)ph_vaddr[1] + (uint64_t)ph_memsz[1]);
+                if (!tgt_in_text && !tgt_in_data) {
+                    copy_err_str(err_buf, err_cap, "sram xtlib: CONST16 relocation target outside PH[0]/PH[1]");
+                    if (out_info) *out_info = info;
+                    return -EPROTO;
+                }
+                reg = (uint32_t)(b0 >> 4);
+                if (r_type == ELF_R_XTENSA_SLOT0_ALT) {
+                    uint32_t tail;
+                    if (pending_cnt[reg] >= ELF_XTENSA_MAX_PENDING_ALT) {
+                        copy_err_str(err_buf, err_cap, "sram xtlib: excessive nested pending CONST16 ALT relocs");
+                        if (out_info) *out_info = info;
+                        return -EPROTO;
+                    }
+                    tail = (pending_head[reg] + pending_cnt[reg]) % ELF_XTENSA_MAX_PENDING_ALT;
+                    pending_alt[reg][tail] = r_add;
+                    pending_cnt[reg]++;
+                } else {
+                    uint32_t alt_add;
+                    if (pending_cnt[reg] == 0u) {
+                        copy_err_str(err_buf, err_cap, "sram xtlib: unpaired CONST16 SLOT0_OP reloc");
+                        if (out_info) *out_info = info;
+                        return -EPROTO;
+                    }
+                    alt_add = pending_alt[reg][pending_head[reg]];
+                    pending_head[reg] = (pending_head[reg] + 1u) % ELF_XTENSA_MAX_PENDING_ALT;
+                    pending_cnt[reg]--;
+                    if (alt_add != r_add) {
+                        copy_err_str(err_buf, err_cap, "sram xtlib: mismatched CONST16 ALT/OP relocation target");
+                        if (out_info) *out_info = info;
+                        return -EPROTO;
+                    }
+                }
+            } else if (r_type == ELF_R_XTENSA_RELATIVE) {
+                uint64_t rel_off;
+                uint32_t orig;
+                bool orig_in_text, orig_in_data;
+
+                if (r_add != 0u || (r_off & 3u) != 0u ||
+                    r_off < ph_vaddr[1] ||
+                    (uint64_t)r_off - (uint64_t)ph_vaddr[1] + 4u > (uint64_t)ph_filesz[1]) {
+                    copy_err_str(err_buf, err_cap, "sram xtlib: R_XTENSA_RELATIVE offset outside PH[1] file data");
+                    if (out_info) *out_info = info;
+                    return -EPROTO;
+                }
+                rel_off = (uint64_t)r_off - (uint64_t)ph_vaddr[1];
+                orig = rd_le32(elf_data + (size_t)ph_off[1] + (size_t)rel_off);
+                /* B4 (P1-06): Enforce strict half-open target bounds [base, base + size). */
+                orig_in_text = ((uint64_t)orig >= (uint64_t)ph_vaddr[0] &&
+                                (uint64_t)orig < (uint64_t)ph_vaddr[0] + (uint64_t)ph_filesz[0]);
+                orig_in_data = ((uint64_t)orig >= (uint64_t)ph_vaddr[1] &&
+                                (uint64_t)orig < (uint64_t)ph_vaddr[1] + (uint64_t)ph_memsz[1]);
+                if (!orig_in_text && !orig_in_data) {
+                    copy_err_str(err_buf, err_cap, "sram xtlib: R_XTENSA_RELATIVE pointer outside PH[0]/PH[1]");
+                    if (out_info) *out_info = info;
+                    return -EPROTO;
+                }
+            } else if (r_type == ELF_R_XTENSA_NONE) {
+                if (r_off != 0u || r_add != 0u) {
+                    copy_err_str(err_buf, err_cap, "sram xtlib: malformed non-zero R_XTENSA_NONE entry");
+                    if (out_info) *out_info = info;
+                    return -EPROTO;
+                }
+            } else {
+                copy_err_str(err_buf, err_cap, "sram xtlib: unsupported dynamic relocation type");
+                if (out_info) *out_info = info;
+                return -EPROTO;
+            }
+        }
+        for (ri = 0u; ri < 16u; ++ri) {
+            if (pending_cnt[ri] != 0u) {
+                copy_err_str(err_buf, err_cap, "sram xtlib: unpaired CONST16 SLOT0_ALT reloc");
+                if (out_info) *out_info = info;
+                return -EPROTO;
+            }
         }
     }
 

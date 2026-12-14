@@ -1813,6 +1813,82 @@ static int count_open_fds(void)
     return cnt;
 }
 
+static void test_write_file_safe_protection(const char *tmp_root)
+{
+    char dir[512], sub[576], in_p[640], in_alias[640], in_hl[640];
+    char out_p[640], wmfw_p[640], base_isp[640], renamed_xcont[640], renamed_wmfw[640];
+    const uint8_t orig_in[] = "name=unit_safe_test\n";
+    const uint8_t pay_a[] = "XISO_OUT_A";
+    const uint8_t pay_b[] = "XISO_OUT_B";
+    const uint8_t xcont_hdr[] = {'X', 'R', 'I', 'N', 'G', '_', 'C', 'O', 'N', 'T', 0, 0};
+    const uint8_t wmfw_hdr[] = {'W', 'M', 'F', 'W', 0, 0, 0, 0};
+    const char *prot[1];
+    xring_isp_write_opts_t opts;
+    uint8_t *rd = NULL;
+    size_t rlen = 0u;
+
+    CHECK(snprintf(dir, sizeof(dir), "%s/safe_io", tmp_root) < (int)sizeof(dir));
+    CHECK(snprintf(sub, sizeof(sub), "%s/sub", dir) < (int)sizeof(sub));
+    (void)mkdir(dir, 0755);
+    (void)mkdir(sub, 0755);
+
+    CHECK(snprintf(in_p, sizeof(in_p), "%s/recipe.conf", dir) < (int)sizeof(in_p));
+    CHECK(snprintf(in_alias, sizeof(in_alias), "%s/sub/../recipe.conf", dir) < (int)sizeof(in_alias));
+    CHECK(snprintf(in_hl, sizeof(in_hl), "%s/recipe_hl.conf", dir) < (int)sizeof(in_hl));
+    CHECK(snprintf(out_p, sizeof(out_p), "%s/out.xiso", dir) < (int)sizeof(out_p));
+    CHECK(snprintf(wmfw_p, sizeof(wmfw_p), "%s/base.wmfw", dir) < (int)sizeof(wmfw_p));
+    CHECK(snprintf(base_isp, sizeof(base_isp), "%s/isp_firmware", dir) < (int)sizeof(base_isp));
+    CHECK(snprintf(renamed_xcont, sizeof(renamed_xcont), "%s/renamed_isp.raw", dir) < (int)sizeof(renamed_xcont));
+    CHECK(snprintf(renamed_wmfw, sizeof(renamed_wmfw), "%s/renamed_dsp.raw", dir) < (int)sizeof(renamed_wmfw));
+
+    (void)unlink(in_p); (void)unlink(in_hl); (void)unlink(out_p);
+    (void)unlink(wmfw_p); (void)unlink(base_isp);
+    (void)unlink(renamed_xcont); (void)unlink(renamed_wmfw);
+
+    CHECK(xring_isp_write_file_atomic(in_p, orig_in, sizeof(orig_in) - 1u) == 0);
+    CHECK(link(in_p, in_hl) == 0);
+
+    memset(&opts, 0, sizeof(opts));
+    opts.flags = (1u << 29);
+    CHECK(xring_isp_write_file_safe(out_p, pay_a, sizeof(pay_a), &opts) == -EINVAL);
+
+    /* Default denies overwrite (-EEXIST), --force permits ordinary regular file */
+    CHECK(xring_isp_write_file_safe(out_p, pay_a, sizeof(pay_a), NULL) == 0);
+    CHECK(xring_isp_write_file_safe(out_p, pay_b, sizeof(pay_b), NULL) == -EEXIST);
+    memset(&opts, 0, sizeof(opts));
+    opts.flags = XRING_ISP_WRITE_FLAG_FORCE;
+    CHECK(xring_isp_write_file_safe(out_p, pay_b, sizeof(pay_b), &opts) == 0);
+    CHECK(xring_isp_read_file_bounded(out_p, 128u, &rd, &rlen) == 0);
+    CHECK(rlen == sizeof(pay_b) && memcmp(rd, pay_b, sizeof(pay_b)) == 0);
+    free(rd); rd = NULL;
+
+    /* Protected input refused even with FORCE (exact, alias, hardlink) */
+    prot[0] = in_p;
+    opts.protected_inputs = prot;
+    opts.protected_input_count = 1u;
+    CHECK(xring_isp_write_file_safe(in_p, pay_b, sizeof(pay_b), &opts) == -EPERM);
+    CHECK(xring_isp_write_file_safe(in_alias, pay_b, sizeof(pay_b), &opts) == -EPERM);
+    CHECK(xring_isp_write_file_safe(in_hl, pay_b, sizeof(pay_b), &opts) == -EPERM);
+
+    /* Base firmware names & magics refused even with FORCE */
+    memset(&opts, 0, sizeof(opts));
+    opts.flags = XRING_ISP_WRITE_FLAG_FORCE;
+    CHECK(xring_isp_write_file_safe(wmfw_p, pay_a, sizeof(pay_a), &opts) == -EPERM);
+    CHECK(xring_isp_write_file_safe(base_isp, pay_a, sizeof(pay_a), &opts) == -EPERM);
+    CHECK(xring_isp_write_file_atomic(renamed_xcont, xcont_hdr, sizeof(xcont_hdr)) == 0);
+    CHECK(xring_isp_write_file_atomic(renamed_wmfw, wmfw_hdr, sizeof(wmfw_hdr)) == 0);
+    CHECK(xring_isp_write_file_safe(renamed_xcont, pay_b, sizeof(pay_b), &opts) == -EPERM);
+    CHECK(xring_isp_write_file_safe(renamed_wmfw, pay_b, sizeof(pay_b), &opts) == -EPERM);
+    CHECK(xring_isp_read_file_bounded(renamed_xcont, 128u, &rd, &rlen) == 0);
+    CHECK(rlen == sizeof(xcont_hdr) && memcmp(rd, xcont_hdr, sizeof(xcont_hdr)) == 0);
+    free(rd); rd = NULL;
+
+    (void)unlink(in_p); (void)unlink(in_hl); (void)unlink(out_p);
+    (void)unlink(wmfw_p); (void)unlink(base_isp);
+    (void)unlink(renamed_xcont); (void)unlink(renamed_wmfw);
+    (void)rmdir(sub); (void)rmdir(dir);
+}
+
 int main(int argc, char **argv)
 {
     const char *tmp_root = (argc >= 2 && argv[1][0] != '\0') ? argv[1] : ".ut_isp_tmp";
@@ -1822,6 +1898,7 @@ int main(int argc, char **argv)
 
     test_crypto_and_math();
     test_utf8_and_io(tmp_root);
+    test_write_file_safe_protection(tmp_root);
     test_locate_firmware_dual_path(tmp_root);
     test_fifo_toctou_pinned(tmp_root);
     test_preset_validation_and_xiso();

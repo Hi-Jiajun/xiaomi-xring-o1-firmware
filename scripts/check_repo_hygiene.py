@@ -361,6 +361,9 @@ def iter_repo_entries(root: Path) -> tuple[list[Path], list[Path]]:
             kept_dirs.append(d)
         dirnames[:] = kept_dirs
         for fn in sorted(filenames):
+            # Git worktrees store a top-level .git pointer file rather than a directory.
+            if base == root and fn == ".git":
+                continue
             files.append(base / fn)
     return files, dir_symlinks
 

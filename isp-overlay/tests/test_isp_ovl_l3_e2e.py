@@ -16,6 +16,12 @@ from pathlib import Path
 
 sys.dont_write_bytecode = True
 
+REPO_SCRIPTS_DIR = Path(__file__).resolve().parent.parent.parent / "scripts"
+if str(REPO_SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(REPO_SCRIPTS_DIR))
+
+from publish_staging import verify_stage_artifact_manifest  # noqa: E402
+
 
 def sha256_bytes(b: bytes) -> str:
     return hashlib.sha256(b).hexdigest()
@@ -47,6 +53,21 @@ def main() -> int:
     ap.add_argument("--bin", required=True, help="Path to xring-isp-ovl-ctl binary.")
     ap.add_argument("--work-dir", required=True, help="NVMe scratch directory.")
     ap.add_argument("--stub-elf", help="Path to built xring_r82_research_stub.elf.")
+    ap.add_argument("--stub-manifest", help="Optional current-round RESEARCH-MANIFEST.json path.")
+    ap.add_argument(
+        "--expected-stub-manifest-sha256",
+        help="Optional expected SHA-256 digest of current-round RESEARCH-MANIFEST.json.",
+    )
+    ap.add_argument("--artifacts-dir", help="Optional current-round production staging dir.")
+    ap.add_argument("--prod-manifest", help="Optional current-round PRODUCTION-MANIFEST.json path.")
+    ap.add_argument(
+        "--expected-prod-manifest-sha256",
+        help="Optional expected SHA-256 digest of current-round PRODUCTION-MANIFEST.json.",
+    )
+    ap.add_argument(
+        "--nested-research-rel",
+        help="Optional relative path of nested research dir inside --artifacts-dir.",
+    )
     ap.add_argument("--ld-library-path", help="Optional LD_LIBRARY_PATH for dynamic .so binary.")
     ap.add_argument("--stock-isp-fw", help="Optional temporary read-only stock isp_firmware path.")
     args = ap.parse_args()
@@ -58,6 +79,8 @@ def main() -> int:
     wstr = str(work_dir)
     if wstr == "/tmp" or wstr.startswith("/tmp/") or wstr == "/dev/shm" or wstr.startswith("/dev/shm/"):
         raise SystemExit("Refusing /tmp or /dev/shm; pass NVMe --work-dir.")
+    if work_dir.exists() and not work_dir.is_dir():
+        raise SystemExit(f"--work-dir exists and is not a directory: {work_dir}")
     work_dir.mkdir(parents=True, exist_ok=True)
     td = Path(tempfile.mkdtemp(prefix="isp_l3_", dir=str(work_dir)))
 
@@ -201,6 +224,21 @@ def main() -> int:
         # 6. Cortex-R82 stub ELF audit & handshake simulations
         if args.stub_elf:
             stub_p = Path(args.stub_elf).resolve()
+            if args.stub_manifest:
+                rm_p = Path(args.stub_manifest).resolve()
+                rm_data = verify_stage_artifact_manifest(
+                    rm_p,
+                    stub_p.parent,
+                    expected_manifest_sha256=args.expected_stub_manifest_sha256,
+                    allowed_unhashed={"RESEARCH-MANIFEST.json", "SHA256SUMS.research"},
+                    label="isp_l3_research_manifest",
+                )
+                ok(
+                    rm_data.get("classification") == "RESEARCH_ONLY_ISOLATED"
+                    and rm_data.get("excluded_from_production_sha256sums") is True
+                    and rm_data.get("artifact") == stub_p.name,
+                    "current-round RESEARCH-MANIFEST.json matches stub_elf",
+                )
             so, _ = run_cli(bin_path, ["r82-audit", "--in", stub_p, "--require-rsc", "--json"], env, 0)
             ja = json.loads(so)
             ok(ja["ok"] and ja["format"] == "elf64" and ja["wx_clean"] and ja["mmio_clean"] and ja["rsc_xring_layout"], "stub r82-audit")
@@ -362,6 +400,94 @@ def main() -> int:
         for argv in rc2_cases:
             _, se = run_cli(bin_path, argv, env, 2)
             ok(len(se.strip()) > 0, f"stderr diagnostic on rc=2 for {argv}")
+
+        # 7b. Output path overwrite protection (ALL-P0-23)
+        prot_dir = td / "out_prot"
+        prot_dir.mkdir()
+        prot_in = prot_dir / "recipe.conf"
+        orig_in_bytes = (presets_dir / "open_neutral_baseline.conf").read_bytes()
+        prot_in.write_bytes(orig_in_bytes)
+        prot_in_hl = prot_dir / "recipe_hl.conf"
+        os.link(prot_in, prot_in_hl)
+        prot_out = prot_dir / "existing.xiso"
+        prot_out.write_bytes(b"KEEP_EXISTING_XISO")
+
+        so_no_frc, _ = run_cli(
+            bin_path, ["preset-build", "--in", prot_in, "--out", prot_out, "--json"], env, 1
+        )
+        ok("EEXIST" in json.loads(so_no_frc)["error"], "preset-build refuses existing file without --force")
+        ok(prot_out.read_bytes() == b"KEEP_EXISTING_XISO", "existing file untouched without --force")
+
+        run_cli(bin_path, ["preset-build", "--in", prot_in, "--out", prot_out, "--force", "--json"], env, 0)
+        ok(prot_out.read_bytes()[:4] == b"XISO", "preset-build --force overwrites ordinary file")
+        run_cli(bin_path, ["preset-build", "--in", prot_in, "--out", prot_out, "--force", "--force"], env, 2)
+
+        for lbl, bad_out in (
+            ("same_in", prot_in),
+            ("alias_in", Path(f"{prot_dir}/./recipe.conf")),
+            ("hl_in", prot_in_hl),
+        ):
+            so_in, _ = run_cli(
+                bin_path, ["preset-build", "--in", prot_in, "--out", bad_out, "--force", "--json"], env, 1
+            )
+            ok("EPERM" in json.loads(so_in)["error"], f"preset-build refuses {lbl} even with --force")
+        ok(prot_in.read_bytes() == orig_in_bytes, "input recipe untouched after overwrite attempts")
+
+        base_isp = prot_dir / "isp_firmware"
+        base_isp.write_bytes(b"XRING_CONT" + b"\x00" * 22)
+        base_wmfw = prot_dir / "base.wmfw"
+        base_wmfw.write_bytes(b"WMFW" + b"\x00" * 28)
+        renamed_xcont = prot_dir / "renamed_base.raw"
+        renamed_xcont.write_bytes(b"XRING_CONT" + b"\x00" * 22)
+        for bad_base in (base_isp, base_wmfw, renamed_xcont):
+            so_b, _ = run_cli(
+                bin_path, ["export-colorcube", "--in", prot_out, "--out", bad_base, "--force", "--json"], env, 1
+            )
+            ok("EPERM" in json.loads(so_b)["error"], f"export-colorcube refuses protected base {bad_base.name}")
+        ok(base_isp.read_bytes()[:10] == b"XRING_CONT", "isp_firmware untouched")
+        ok(base_wmfw.read_bytes()[:4] == b"WMFW", "base.wmfw untouched")
+        ok(renamed_xcont.read_bytes()[:10] == b"XRING_CONT", "renamed XRING_CONT untouched")
+
+        # 7b. P1-10C: Current-round production manifest strict consumption check (if passed by pipeline)
+        if args.prod_manifest or args.artifacts_dir:
+            ok(
+                bool(args.prod_manifest) and bool(args.artifacts_dir),
+                "--prod-manifest and --artifacts-dir must be provided together",
+            )
+            adir = Path(args.artifacts_dir).resolve()
+            excl_set = {args.nested_research_rel} if args.nested_research_rel else set()
+            prod_m = verify_stage_artifact_manifest(
+                Path(args.prod_manifest),
+                adir,
+                expected_manifest_sha256=args.expected_prod_manifest_sha256,
+                allowed_unhashed={
+                    "PRODUCTION-MANIFEST.json",
+                    "SHA256SUMS",
+                    "L1-host-5mode-fortify3.log",
+                    "L2-build-elf-hygiene.log",
+                    "L3-e2e-golden-replay.log",
+                    "build-gate-report.json",
+                },
+                excluded_prefixes=excl_set,
+                label="isp_l3_prod_manifest",
+            )
+            ok(
+                prod_m.get("station") == "F-3"
+                and prod_m.get("r82_stub_excluded_from_production_manifest") is True,
+                "current-round ISP PRODUCTION-MANIFEST.json enforces F-3 & R82 exclusion",
+            )
+            ok(
+                not any(
+                    ("r82" in k.lower() or "stub" in k.lower() or "research" in k.lower())
+                    for k in prod_m["files"]
+                ),
+                "current-round ISP production files contain zero R82/research entries",
+            )
+            for ex_name in prod_m.get("production_example_artifacts", []):
+                ok(ex_name in prod_m["files"], f"example artifact in manifest: {ex_name}")
+                if ex_name.endswith(".xiso"):
+                    so_ev, _ = run_cli(bin_path, ["preset-validate", "--in", adir / ex_name, "--json"], env, 0)
+                    ok(json.loads(so_ev)["ok"] is True, f"current-round xiso validate: {ex_name}")
 
         # 8. Optional read-only stock /vendor/firmware/isp_firmware (fallback /odm/firmware/isp_firmware) header audit
         if args.stock_isp_fw:

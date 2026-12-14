@@ -4,7 +4,7 @@
 PYTHON ?= python3 -B
 OUT_DIR ?= .build_tmp/out
 
-.PHONY: all host test hygiene hygiene-selftest verify verify-f1 verify-f2 verify-f3 clean
+.PHONY: all host test hygiene hygiene-selftest publish-selftest verify verify-f1 verify-f2 verify-f3 clean
 
 all: host
 
@@ -24,13 +24,19 @@ hygiene:
 hygiene-selftest:
 	$(PYTHON) scripts/check_repo_hygiene.py --root . --check-dco --self-test --work-dir .build_tmp
 
-verify-f1: hygiene-selftest
+publish-selftest:
+	$(PYTHON) scripts/publish_staging.py --self-test --work-dir .build_tmp
+	$(PYTHON) scripts/test_isp_publish_manifest.py --work-dir .build_tmp
+	$(PYTHON) scripts/test_l3_workdir_sentinel.py --root . --work-dir .build_tmp
+	$(PYTHON) scripts/test_round_manifest_isolation.py --work-dir .build_tmp
+
+verify-f1: hygiene-selftest publish-selftest
 	$(PYTHON) cirrus-csdsp/scripts/build_and_verify_csdsp.py --out-dir $(OUT_DIR)/f1
 
-verify-f2: hygiene-selftest
+verify-f2: hygiene-selftest publish-selftest
 	$(PYTHON) vdsp-xrp/scripts/build_and_verify_vdsp_xrp.py --out-dir $(OUT_DIR)/f2
 
-verify-f3: hygiene-selftest
+verify-f3: hygiene-selftest publish-selftest
 	$(PYTHON) isp-overlay/scripts/build_and_verify_isp_ovl.py --out-dir $(OUT_DIR)/f3
 
 verify: verify-f1 verify-f2 verify-f3

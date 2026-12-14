@@ -209,129 +209,34 @@ static int parse_bool_strict(const char *s, bool *out)
     return -EINVAL;
 }
 
-static double biquad_mag_sq_cs(const xring_biquad_f64_t *bq, double c1, double s1)
-{
-    double c2 = c1 * c1 - s1 * s1;
-    double s2 = 2.0 * s1 * c1;
-    double nr = bq->b0 + bq->b1 * c1 + bq->b2 * c2;
-    double ni = -(bq->b1 * s1 + bq->b2 * s2);
-    double dr = 1.0 + bq->a1 * c1 + bq->a2 * c2;
-    double di = -(bq->a1 * s1 + bq->a2 * s2);
-    double den = dr * dr + di * di;
-    if (den < 1.0e-30)
-        return 1.0e30;
-    return (nr * nr + ni * ni) / den;
-}
-
-static int eval_cascade_cs(double master_sq, const xring_biquad_f64_t *bqs,
-                           uint32_t band_count, double c1, double s1,
-                           double max_mag_sq, const char *label,
-                           char *err_buf, size_t err_cap)
-{
-    double mag_sq = master_sq;
-    uint32_t b;
-    for (b = 0u; b < band_count; ++b) {
-        double h2 = biquad_mag_sq_cs(&bqs[b], c1, s1);
-        if (!(h2 >= 0.0) || h2 > 1.0e6) {
-            set_err(err_buf, err_cap, "CS35L43 biquad[%u] unstable magnitude (%s)", b, label);
-            return -ERANGE;
-        }
-        mag_sq *= h2;
-    }
-    if (mag_sq > max_mag_sq) {
-        set_err(err_buf, err_cap,
-                "CS35L43 combined EQ response exceeds 0.0 dB ceiling (%s, |H|^2=%.4f)",
-                label, mag_sq);
-        return -ERANGE;
-    }
-    return 0;
-}
-
 static int check_combined_response(uint32_t sr, int32_t master_gain_mdb,
                                    const xring_biquad_f64_t *bqs,
-                                   const double *band_freqs,
                                    uint32_t band_count,
                                    char *err_buf, size_t err_cap)
 {
-    /* Allow +0.004 dB (mag_sq <= 1.001) rounding margin for Q2.21 quantization. */
-    static const double MAX_MAG_SQ = 1.001;
+    /* Enforce strict <= 0.0 dB (|H(e^{j*omega})|^2 <= 1.0) hardware ceiling. */
+    static const double MAX_MAG_SQ = 1.0;
     double master_lin = xring_csdsp_db_to_linear((double)master_gain_mdb / 1000.0);
     double master_sq = master_lin * master_lin;
-    double f_min = 10.0;
-    double f_max = 0.495 * (double)sr;
-    uint32_t i, b;
+    double peak_sq = 0.0;
+    double peak_omega = 0.0;
     int rc;
 
-    /* Check DC (omega=0) and Nyquist (omega=pi) directly. */
-    if ((rc = eval_cascade_cs(master_sq, bqs, band_count, 1.0, 0.0, MAX_MAG_SQ, "DC", err_buf, err_cap)) != 0 ||
-        (rc = eval_cascade_cs(master_sq, bqs, band_count, -1.0, 0.0, MAX_MAG_SQ, "Nyquist", err_buf, err_cap)) != 0)
+    rc = xring_csdsp_biquad_cascade_max_mag_sq(bqs, (size_t)band_count,
+                                               master_sq, MAX_MAG_SQ,
+                                               &peak_sq, &peak_omega);
+    if (rc != 0) {
+        double peak_hz = (peak_omega * (double)sr) / (2.0 * XRING_CSDSP_PI);
+        if (f64_is_finite_local(peak_sq) && peak_sq > MAX_MAG_SQ) {
+            set_err(err_buf, err_cap,
+                    "CS35L43 combined EQ response exceeds 0.0 dB ceiling (|H|^2=%.6f at %.2f Hz)",
+                    peak_sq, peak_hz);
+        } else {
+            set_err(err_buf, err_cap,
+                    "CS35L43 combined EQ response failed rigorous <= 0.0 dB proof near %.2f Hz",
+                    peak_hz);
+        }
         return rc;
-
-    /* Check each band's analytical denominator minimum c* and exact d|H(c)|^2/dc = 0 roots. */
-    for (b = 0u; b < band_count; ++b) {
-        const xring_biquad_f64_t *bq = &bqs[b];
-        double p0 = bq->b0 * bq->b0 + bq->b1 * bq->b1 + bq->b2 * bq->b2 - 2.0 * bq->b0 * bq->b2;
-        double p1 = 2.0 * bq->b1 * (bq->b0 + bq->b2);
-        double p2 = 4.0 * bq->b0 * bq->b2;
-        double q0 = 1.0 + bq->a1 * bq->a1 + bq->a2 * bq->a2 - 2.0 * bq->a2;
-        double q1 = 2.0 * bq->a1 * (1.0 + bq->a2);
-        double q2 = 4.0 * bq->a2;
-        double ca = p2 * q1 - p1 * q2;
-        double cb = 2.0 * (p2 * q0 - p0 * q2);
-        double cc = p1 * q0 - p0 * q1;
-        double cands[3];
-        size_t ncand = 0u, ci;
-
-        if (bq->a2 > 1.0e-12)
-            cands[ncand++] = -(bq->a1 * (1.0 + bq->a2)) / (4.0 * bq->a2);
-        if (ca > 1.0e-18 || ca < -1.0e-18) {
-            double disc = cb * cb - 4.0 * ca * cc;
-            if (disc >= 0.0) {
-                double sd = xring_csdsp_sqrt(disc);
-                double qv = -0.5 * (cb + ((cb >= 0.0) ? sd : -sd));
-                cands[ncand++] = qv / ca;
-                if (qv > 1.0e-30 || qv < -1.0e-30)
-                    cands[ncand++] = cc / qv;
-            }
-        } else if (cb > 1.0e-18 || cb < -1.0e-18) {
-            cands[ncand++] = -cc / cb;
-        }
-        for (ci = 0u; ci < ncand; ++ci) {
-            double c_star = cands[ci];
-            if (c_star > -1.0 && c_star < 1.0) {
-                double s_star = xring_csdsp_sqrt(1.0 - c_star * c_star);
-                rc = eval_cascade_cs(master_sq, bqs, band_count, c_star, s_star,
-                                     MAX_MAG_SQ, "pole_peak", err_buf, err_cap);
-                if (rc != 0)
-                    return rc;
-            }
-        }
-    }
-
-    /* 256 log-spaced (scaled to full sr Nyquist) + 256 linear-spaced + exact band centers. */
-    {
-        double log_span = (sr <= 48000u) ? 3.38 : ((sr <= 96000u) ? 3.68 : 3.98);
-        for (i = 0u; i < 512u + band_count; ++i) {
-            double f, omega;
-            if (i < 256u) {
-                double t = (double)i / 255.0;
-                f = f_min * xring_csdsp_pow10(t * log_span);
-                if (f > f_max) f = f_max;
-            } else if (i < 512u) {
-                double t = (double)(i - 256u) / 255.0;
-                f = f_min + t * (f_max - f_min);
-            } else {
-                f = band_freqs[i - 512u];
-                if (f < f_min) f = f_min;
-                if (f > f_max) f = f_max;
-            }
-            omega = 2.0 * XRING_CSDSP_PI * f / (double)sr;
-            rc = eval_cascade_cs(master_sq, bqs, band_count,
-                                 xring_csdsp_cos(omega), xring_csdsp_sin(omega),
-                                 MAX_MAG_SQ, "freq_grid", err_buf, err_cap);
-            if (rc != 0)
-                return rc;
-        }
     }
     return 0;
 }
@@ -415,7 +320,6 @@ XRING_CSDSP_API int xring_csdsp_cs35l43_validate_cfg(
     uint8_t vbst_reg = 0u;
     uint32_t calr_raw = 0u;
     xring_biquad_f64_t q_bqs[XRING_CS35L43_MAX_BANDS] = {{0}};
-    double freqs[XRING_CS35L43_MAX_BANDS] = {0};
     uint32_t i;
     int rc;
 
@@ -538,11 +442,10 @@ XRING_CSDSP_API int xring_csdsp_cs35l43_validate_cfg(
         q_bqs[i].b2 = (double)q21.b2 / XRING_CSDSP_Q21_SCALE;
         q_bqs[i].a1 = (double)q21.a1 / XRING_CSDSP_Q21_SCALE;
         q_bqs[i].a2 = (double)q21.a2 / XRING_CSDSP_Q21_SCALE;
-        freqs[i] = (b->type == XRING_BIQUAD_FLAT) ? 1000.0 : ((double)fmhz / 1000.0);
     }
 
     return check_combined_response(cfg->sample_rate_hz, cfg->master_gain_mdb,
-                                   q_bqs, freqs, cfg->band_count, err_buf, err_cap);
+                                   q_bqs, cfg->band_count, err_buf, err_cap);
 }
 
 static int apply_top_kv(xring_cs35l43_cfg_t *cfg, const char *key, const char *val,
@@ -735,9 +638,9 @@ static int parse_cs35l43_json(const char *s, size_t len, xring_cs35l43_cfg_t *cf
     pos++;
     skip_ws(s, len, &pos);
     if (pos < len && s[pos] == '}') {
-        pos++;
-        skip_ws(s, len, &pos);
-        return (pos == len) ? 0 : -EINVAL;
+        set_err(err_buf, err_cap,
+                "empty CS35L43 JSON config (specify parameters or use explicit preset)");
+        return -EINVAL;
     }
 
     for (;;) {
@@ -793,7 +696,8 @@ static int parse_cs35l43_json(const char *s, size_t len, xring_cs35l43_cfg_t *cf
                     pos++;
                     skip_ws(s, len, &pos);
                     if (pos < len && s[pos] == '}') {
-                        pos++;
+                        set_err(err_buf, err_cap, "empty CS35L43 JSON band object");
+                        return -EINVAL;
                     } else {
                         for (;;) {
                             char bk[32], bv[64];
@@ -832,6 +736,15 @@ static int parse_cs35l43_json(const char *s, size_t len, xring_cs35l43_cfg_t *cf
                             set_err(err_buf, err_cap, "malformed JSON band object");
                             return -EINVAL;
                         }
+                    }
+                    if ((bseen & (1u << 0)) == 0u) {
+                        set_err(err_buf, err_cap, "CS35L43 JSON band object missing required 'type'");
+                        return -EINVAL;
+                    }
+                    if (b.type != XRING_BIQUAD_FLAT && (bseen & ((1u << 1) | (1u << 2))) != ((1u << 1) | (1u << 2))) {
+                        set_err(err_buf, err_cap,
+                                "CS35L43 JSON non-flat band missing required 'freq_hz' and 'q'");
+                        return -EINVAL;
                     }
                     cfg->bands[cfg->band_count++] = b;
                     skip_ws(s, len, &pos);
@@ -894,6 +807,11 @@ static int parse_cs35l43_json(const char *s, size_t len, xring_cs35l43_cfg_t *cf
     skip_ws(s, len, &pos);
     if (pos != len) {
         set_err(err_buf, err_cap, "trailing data after CS35L43 JSON object");
+        return -EINVAL;
+    }
+    if (top_seen == 0u && cfg->band_count == 0u) {
+        set_err(err_buf, err_cap,
+                "CS35L43 JSON config contains no tuning parameters (use explicit preset if defaults intended)");
         return -EINVAL;
     }
     return 0;
@@ -982,6 +900,22 @@ XRING_CSDSP_API int xring_csdsp_cs35l43_parse_config(
                 set_err(err_buf, err_cap, "unknown section '%s' on line %zu", t, line_no);
                 return -EINVAL;
             }
+            if (in_band) {
+                if (band_seen == 0u) {
+                    set_err(err_buf, err_cap, "empty CS35L43 [band] section without parameters");
+                    return -EINVAL;
+                }
+                if ((band_seen & (1u << 0)) == 0u) {
+                    set_err(err_buf, err_cap, "CS35L43 [band] section missing required 'type'");
+                    return -EINVAL;
+                }
+                if (cfg.bands[cfg.band_count - 1u].type != XRING_BIQUAD_FLAT &&
+                    (band_seen & ((1u << 1) | (1u << 2))) != ((1u << 1) | (1u << 2))) {
+                    set_err(err_buf, err_cap,
+                            "CS35L43 non-flat [band] section missing required 'freq_hz' and 'q'");
+                    return -EINVAL;
+                }
+            }
             if (cfg.band_count >= XRING_CS35L43_MAX_BANDS) {
                 set_err(err_buf, err_cap, "too many [band] sections (max %u)",
                         XRING_CS35L43_MAX_BANDS);
@@ -1017,6 +951,28 @@ XRING_CSDSP_API int xring_csdsp_cs35l43_parse_config(
             rc = apply_top_kv(&cfg, k, v, &top_seen, err_buf, err_cap);
         if (rc != 0)
             return rc;
+    }
+
+    if (in_band) {
+        if (band_seen == 0u) {
+            set_err(err_buf, err_cap, "empty CS35L43 [band] section without parameters");
+            return -EINVAL;
+        }
+        if ((band_seen & (1u << 0)) == 0u) {
+            set_err(err_buf, err_cap, "CS35L43 [band] section missing required 'type'");
+            return -EINVAL;
+        }
+        if (cfg.bands[cfg.band_count - 1u].type != XRING_BIQUAD_FLAT &&
+            (band_seen & ((1u << 1) | (1u << 2))) != ((1u << 1) | (1u << 2))) {
+            set_err(err_buf, err_cap,
+                    "CS35L43 non-flat [band] section missing required 'freq_hz' and 'q'");
+            return -EINVAL;
+        }
+    }
+    if (top_seen == 0u && cfg.band_count == 0u) {
+        set_err(err_buf, err_cap,
+                "empty CS35L43 config (whitespace or comments only; specify parameters or explicit preset)");
+        return -EINVAL;
     }
 
     rc = xring_csdsp_cs35l43_validate_cfg(&cfg, err_buf, err_cap);
@@ -1217,7 +1173,6 @@ XRING_CSDSP_API int xring_csdsp_cs35l43_validate_open_payload(
     int32_t master_mdb, peak_mdb, drc_thr;
     size_t expected_len;
     xring_biquad_f64_t bqs[XRING_CS35L43_MAX_BANDS] = {{0}};
-    double freqs[XRING_CS35L43_MAX_BANDS] = {0};
     uint16_t i;
     int rc;
 
@@ -1356,10 +1311,9 @@ XRING_CSDSP_API int xring_csdsp_cs35l43_validate_open_payload(
             set_err(err_buf, err_cap, "X35T band[%u] pole outside unit circle", i);
             return -ERANGE;
         }
-        freqs[i] = (ftype == (uint32_t)XRING_BIQUAD_FLAT) ? 1000.0 : ((double)fmhz / 1000.0);
     }
 
-    rc = check_combined_response(sr, master_mdb, bqs, freqs, bcnt, err_buf, err_cap);
+    rc = check_combined_response(sr, master_mdb, bqs, bcnt, err_buf, err_cap);
     if (rc != 0)
         return rc;
 

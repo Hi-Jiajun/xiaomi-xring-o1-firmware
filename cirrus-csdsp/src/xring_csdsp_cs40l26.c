@@ -776,9 +776,9 @@ static int parse_cs40l26_json(const char *s, size_t len, xring_cs40l26_cfg_t *cf
     pos++;
     skip_ws(s, len, &pos);
     if (pos < len && s[pos] == '}') {
-        pos++;
-        skip_ws(s, len, &pos);
-        return (pos == len) ? 0 : -EINVAL;
+        set_err(err_buf, err_cap,
+                "empty CS40L26A JSON config (explicit waveform parameters required)");
+        return -EINVAL;
     }
 
     for (;;) {
@@ -823,10 +823,6 @@ static int parse_cs40l26_json(const char *s, size_t len, xring_cs40l26_cfg_t *cf
                     }
                     memset(&w, 0, sizeof(w));
                     w.wave_id = (uint16_t)cfg->wave_count;
-                    w.kind = XRING_WAVE_CLICK;
-                    w.amplitude_pct = 40u;
-                    w.duty_cycle_pct = 40u;
-                    w.duration_ms = 10u;
 
                     skip_ws(s, len, &pos);
                     if (pos >= len || s[pos] != '{') {
@@ -836,7 +832,9 @@ static int parse_cs40l26_json(const char *s, size_t len, xring_cs40l26_cfg_t *cf
                     pos++;
                     skip_ws(s, len, &pos);
                     if (pos < len && s[pos] == '}') {
-                        pos++;
+                        set_err(err_buf, err_cap,
+                                "empty CS40L26A JSON wave object (explicit wave parameters required)");
+                        return -EINVAL;
                     } else {
                         for (;;) {
                             char wk[32], wv[64];
@@ -878,6 +876,15 @@ static int parse_cs40l26_json(const char *s, size_t len, xring_cs40l26_cfg_t *cf
                             if (pos < len && s[pos] == ',') { pos++; continue; }
                             if (pos < len && s[pos] == '}') { pos++; break; }
                             set_err(err_buf, err_cap, "malformed JSON wave object");
+                            return -EINVAL;
+                        }
+                    }
+                    {
+                        const uint32_t req_wave_mask = (1u << 1) | (1u << 2) | (1u << 3) | (1u << 4);
+                        if ((wseen & req_wave_mask) != req_wave_mask) {
+                            set_err(err_buf, err_cap,
+                                    "CS40L26A JSON wave[%u] missing required parameter (kind, amplitude_pct, duty_cycle_pct, duration_ms)",
+                                    cfg->wave_count);
                             return -EINVAL;
                         }
                     }
@@ -1022,6 +1029,19 @@ XRING_CSDSP_API int xring_csdsp_cs40l26_parse_config(
                 set_err(err_buf, err_cap, "unknown section '%s' on line %zu", t, line_no);
                 return -EINVAL;
             }
+            if (in_wave) {
+                const uint32_t req_wave_mask = (1u << 1) | (1u << 2) | (1u << 3) | (1u << 4);
+                if (wave_seen == 0u) {
+                    set_err(err_buf, err_cap,
+                            "empty CS40L26A [wave] section without parameters (explicit wave parameters required)");
+                    return -EINVAL;
+                }
+                if ((wave_seen & req_wave_mask) != req_wave_mask) {
+                    set_err(err_buf, err_cap,
+                            "CS40L26A [wave] section missing required parameter (kind, amplitude_pct, duty_cycle_pct, duration_ms)");
+                    return -EINVAL;
+                }
+            }
             if (cfg.wave_count >= XRING_CS40L26_MAX_WAVES) {
                 set_err(err_buf, err_cap, "too many [wave] sections (max %u)",
                         XRING_CS40L26_MAX_WAVES);
@@ -1031,10 +1051,6 @@ XRING_CSDSP_API int xring_csdsp_cs40l26_parse_config(
             wave_seen = 0u;
             memset(&cfg.waves[cfg.wave_count], 0, sizeof(cfg.waves[0]));
             cfg.waves[cfg.wave_count].wave_id = (uint16_t)cfg.wave_count;
-            cfg.waves[cfg.wave_count].kind = XRING_WAVE_CLICK;
-            cfg.waves[cfg.wave_count].amplitude_pct = 40u;
-            cfg.waves[cfg.wave_count].duty_cycle_pct = 40u;
-            cfg.waves[cfg.wave_count].duration_ms = 10u;
             cfg.wave_count++;
             continue;
         }
@@ -1059,6 +1075,25 @@ XRING_CSDSP_API int xring_csdsp_cs40l26_parse_config(
             rc = apply_top_kv(&cfg, k, v, &top_seen, err_buf, err_cap);
         if (rc != 0)
             return rc;
+    }
+
+    if (in_wave) {
+        const uint32_t req_wave_mask = (1u << 1) | (1u << 2) | (1u << 3) | (1u << 4);
+        if (wave_seen == 0u) {
+            set_err(err_buf, err_cap,
+                    "empty CS40L26A [wave] section without parameters (explicit wave parameters required)");
+            return -EINVAL;
+        }
+        if ((wave_seen & req_wave_mask) != req_wave_mask) {
+            set_err(err_buf, err_cap,
+                    "CS40L26A [wave] section missing required parameter (kind, amplitude_pct, duty_cycle_pct, duration_ms)");
+            return -EINVAL;
+        }
+    }
+    if (top_seen == 0u && cfg.wave_count == 0u) {
+        set_err(err_buf, err_cap,
+                "empty CS40L26A config (whitespace or comments only; explicit waveform config required)");
+        return -EINVAL;
     }
 
     rc = xring_csdsp_cs40l26_validate_cfg(&cfg, err_buf, err_cap);

@@ -29,6 +29,23 @@ from pathlib import Path
 
 sys.dont_write_bytecode = True
 
+REPO_SCRIPTS_DIR = Path(__file__).resolve().parent.parent.parent / "scripts"
+if str(REPO_SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(REPO_SCRIPTS_DIR))
+
+from publish_staging import (  # noqa: E402
+    atomic_publish_dir,
+    cleanup_staging_dir,
+    create_staging_dir,
+    validate_publish_target,
+    verify_dir_manifest_exact,
+)
+
+
+def check(cond: bool, msg: str) -> None:
+    if not cond:
+        raise AssertionError(msg)
+
 XTENSA_CANDIDATES = [
     "xtensa-xring-vdsp-gcc",
     "xt-clang",
@@ -108,6 +125,7 @@ ELF_SHF_ALLOC = 2
 ELF_SHF_EXECINSTR = 4
 
 ELF_DT_NULL = 0
+ELF_DT_NEEDED = 1
 ELF_DT_STRTAB = 5
 ELF_DT_RELA = 7
 ELF_DT_RELASZ = 8
@@ -115,8 +133,16 @@ ELF_DT_RELAENT = 9
 ELF_DT_STRSZ = 10
 ELF_DT_INIT = 12
 ELF_DT_FINI = 13
+ELF_DT_TEXTREL = 22
+ELF_DT_FLAGS = 30
+ELF_DF_TEXTREL = 0x4
 ELF_DT_XTENSA_GOT_LOC_OFF = 0x70000000
 ELF_DT_XTENSA_GOT_LOC_SZ = 0x70000001
+ELF_UNIQUE_DYN_TAGS = frozenset({
+    ELF_DT_INIT, ELF_DT_FINI, ELF_DT_RELA, ELF_DT_RELASZ, ELF_DT_RELAENT,
+    ELF_DT_XTENSA_GOT_LOC_OFF, ELF_DT_XTENSA_GOT_LOC_SZ,
+    ELF_DT_STRTAB, ELF_DT_STRSZ, ELF_DT_FLAGS,
+})
 
 R_XTENSA_NONE = 0
 R_XTENSA_32 = 1
@@ -252,8 +278,8 @@ def _verify_xtlib_relocation_simulation(elf_bytes: bytes) -> dict:
       - xtlib_relocate_pi_lib (0x10195d6c): applies R_XTENSA_SLOT0_ALT/OP & R_XTENSA_RELATIVE
     """
     ehdr, secs = _parse_elf32_sections(elf_bytes)
-    assert ehdr["e_type"] == 2, f"Expected ET_EXEC (2), got {ehdr['e_type']}"
-    assert ehdr["e_phnum"] == 4, f"Expected 4 PHDRs, got {ehdr['e_phnum']}"
+    check(ehdr["e_type"] == 2, f"Expected ET_EXEC (2), got {ehdr['e_type']}")
+    check(ehdr["e_phnum"] == 4, f"Expected 4 PHDRs, got {ehdr['e_phnum']}")
     phs = []
     for idx in range(4):
         p = struct.unpack_from("<IIIIIIII", elf_bytes, ehdr["e_phoff"] + idx * 32)
@@ -261,20 +287,23 @@ def _verify_xtlib_relocation_simulation(elf_bytes: bytes) -> dict:
             "type": p[0], "offset": p[1], "vaddr": p[2], "paddr": p[3],
             "filesz": p[4], "memsz": p[5], "flags": p[6], "align": p[7],
         })
-    assert phs[0]["type"] == ELF_PT_LOAD and (phs[0]["flags"] & 7) == (ELF_PF_R | ELF_PF_X)
-    assert phs[1]["type"] == ELF_PT_LOAD and (phs[1]["flags"] & 7) == (ELF_PF_R | ELF_PF_W | ELF_PF_X)
-    assert phs[2]["type"] == ELF_PT_LOAD and (phs[2]["flags"] & 7) == (ELF_PF_W | ELF_PF_X)
-    assert phs[3]["type"] == ELF_PT_DYNAMIC and (phs[3]["flags"] & 7) == (ELF_PF_R | ELF_PF_W)
-    assert phs[0]["align"] == XTENSA_SEG_ALIGN and phs[1]["align"] == XTENSA_SEG_ALIGN
-    assert phs[2]["align"] == XTENSA_SEG_ALIGN
+    check(phs[0]["type"] == ELF_PT_LOAD and (phs[0]["flags"] & 7) == (ELF_PF_R | ELF_PF_X), 'phs[0]["type"] == ELF_PT_LOAD and (phs[0]["flags"] & 7) == (ELF_PF_R | ELF_PF_X)')
+    check(phs[1]["type"] == ELF_PT_LOAD and (phs[1]["flags"] & 7) == (ELF_PF_R | ELF_PF_W | ELF_PF_X), 'phs[1]["type"] == ELF_PT_LOAD and (phs[1]["flags"] & 7) == (ELF_PF_R | ELF_PF_W | ELF_PF_X)')
+    check(phs[2]["type"] == ELF_PT_LOAD and (phs[2]["flags"] & 7) == (ELF_PF_W | ELF_PF_X), 'phs[2]["type"] == ELF_PT_LOAD and (phs[2]["flags"] & 7) == (ELF_PF_W | ELF_PF_X)')
+    check(phs[3]["type"] == ELF_PT_DYNAMIC and (phs[3]["flags"] & 7) == (ELF_PF_R | ELF_PF_W), 'phs[3]["type"] == ELF_PT_DYNAMIC and (phs[3]["flags"] & 7) == (ELF_PF_R | ELF_PF_W)')
+    check(phs[0]["align"] == XTENSA_SEG_ALIGN and phs[1]["align"] == XTENSA_SEG_ALIGN, 'phs[0]["align"] == XTENSA_SEG_ALIGN and phs[1]["align"] == XTENSA_SEG_ALIGN')
+    check(phs[2]["align"] == XTENSA_SEG_ALIGN, 'phs[2]["align"] == XTENSA_SEG_ALIGN')
 
     # Enforce zero W+X section headers (code/data remain strictly separated at section level).
     max_sh_align = 1
     for sec in secs:
         if (sec["sh_flags"] & ELF_SHF_ALLOC) != 0:
-            assert (sec["sh_flags"] & (ELF_SHF_WRITE | ELF_SHF_EXECINSTR)) != (
+            check(
+                (sec["sh_flags"] & (ELF_SHF_WRITE | ELF_SHF_EXECINSTR)) != (
                 ELF_SHF_WRITE | ELF_SHF_EXECINSTR
-            ), f"Forbidden W+X section header: {sec['name']}"
+            ),
+                f"Forbidden W+X section header: {sec['name']}",
+            )
         if sec["sh_type"] != ELF_SHT_NULL and sec["sh_size"] != 0 and sec["sh_addralign"] > max_sh_align:
             max_sh_align = sec["sh_addralign"]
 
@@ -287,19 +316,41 @@ def _verify_xtlib_relocation_simulation(elf_bytes: bytes) -> dict:
     dyn_ph = phs[3]
     dyn_off = dyn_ph["offset"]
     dyn_sz = dyn_ph["filesz"]
-    assert dyn_sz % 8 == 0 and dyn_sz >= 8
-    assert meta_ph["offset"] <= dyn_off and dyn_off + dyn_sz <= meta_ph["offset"] + meta_ph["filesz"]
+    check(dyn_sz % 8 == 0 and dyn_sz >= 8, 'dyn_sz % 8 == 0 and dyn_sz >= 8')
+    check(meta_ph["offset"] <= dyn_off and dyn_off + dyn_sz <= meta_ph["offset"] + meta_ph["filesz"], 'meta_ph["offset"] <= dyn_off and dyn_off + dyn_sz <= meta_ph["offset"] + meta_ph["filesz"]')
     tags: dict[int, int] = {}
+    found_dt_null = False
     for off in range(dyn_off, dyn_off + dyn_sz, 8):
         tag, val = struct.unpack_from("<II", elf_bytes, off)
         if tag == ELF_DT_NULL:
+            found_dt_null = True
             break
+        check(
+            tag != ELF_DT_TEXTREL and not (tag == ELF_DT_FLAGS and (val & ELF_DF_TEXTREL) != 0),
+            "Forbidden DT_TEXTREL/DF_TEXTREL in PT_DYNAMIC",
+        )
+        check(tag != ELF_DT_NEEDED, "Forbidden DT_NEEDED in standalone PIL")
+        if tag in ELF_UNIQUE_DYN_TAGS:
+            check(tag not in tags, f"Duplicate critical dynamic tag 0x{tag:x}")
         tags[tag] = val
+    check(found_dt_null, "PT_DYNAMIC missing required DT_NULL terminator")
 
     for req in (ELF_DT_INIT, ELF_DT_FINI, ELF_DT_RELA, ELF_DT_RELASZ, ELF_DT_RELAENT,
                 ELF_DT_XTENSA_GOT_LOC_OFF, ELF_DT_XTENSA_GOT_LOC_SZ):
-        assert req in tags, f"Missing required xtlib dynamic tag 0x{req:x}"
-    assert tags[ELF_DT_RELAENT] == 12
+        check(req in tags, f"Missing required xtlib dynamic tag 0x{req:x}")
+    check(tags[ELF_DT_RELAENT] == 12, 'tags[ELF_DT_RELAENT] == 12')
+    got_off = tags[ELF_DT_XTENSA_GOT_LOC_OFF]
+    got_sz = tags[ELF_DT_XTENSA_GOT_LOC_SZ]
+    if got_sz != 0:
+        check(got_sz % 8 == 0 and got_off % 4 == 0, "DT_XTENSA_GOT_LOC alignment invalid")
+        check(
+            meta_ph["vaddr"] <= got_off and got_off + got_sz <= meta_ph["vaddr"] + meta_ph["filesz"],
+            "DT_XTENSA_GOT_LOC range outside PH[2]",
+        )
+        check(
+            got_off + got_sz <= dyn_ph["vaddr"] or got_off >= dyn_ph["vaddr"] + dyn_ph["filesz"],
+            "DT_XTENSA_GOT_LOC overlaps PT_DYNAMIC",
+        )
 
     text_vaddr = phs[0]["vaddr"]
     text_buf = bytearray(elf_bytes[phs[0]["offset"]: phs[0]["offset"] + phs[0]["filesz"]])
@@ -309,8 +360,8 @@ def _verify_xtlib_relocation_simulation(elf_bytes: bytes) -> dict:
 
     for sym_name, addr in (("DT_INIT", tags[ELF_DT_INIT]), ("DT_FINI", tags[ELF_DT_FINI]),
                            ("e_entry", ehdr["e_entry"])):
-        assert text_vaddr <= addr < text_vaddr + len(text_buf), f"{sym_name} outside .text"
-        assert text_buf[addr - text_vaddr] == 0x36, f"{sym_name} does not start with Xtensa entry"
+        check(text_vaddr <= addr and addr - text_vaddr + 3 <= len(text_buf), f"{sym_name} outside .text")
+        check(text_buf[addr - text_vaddr] == 0x36, f"{sym_name} does not start with Xtensa entry")
 
     # Simulate relocating text -> 0x20000000 and data -> 0x20100000
     dst_text = 0x20000000
@@ -321,10 +372,22 @@ def _verify_xtlib_relocation_simulation(elf_bytes: bytes) -> dict:
     # Exact sram.bin 0x10195cf6..0x10195d06 formula: (DT_RELA - PH[2].vaddr) + PH[2].offset
     rela_vaddr = tags[ELF_DT_RELA]
     rela_sz = tags[ELF_DT_RELASZ]
-    assert meta_ph["vaddr"] <= rela_vaddr and rela_vaddr + rela_sz <= meta_ph["vaddr"] + meta_ph["filesz"]
-    rela_foff = meta_ph["offset"] + (rela_vaddr - meta_ph["vaddr"])
+    check(rela_sz % 12 == 0, "DT_RELASZ not a multiple of 12")
     rela_cnt = rela_sz // 12
-    assert rela_foff + rela_cnt * 12 <= len(elf_bytes)
+    if rela_sz > 0:
+        check(rela_vaddr % 4 == 0, "DT_RELA not 4-byte aligned")
+        check(
+            meta_ph["vaddr"] <= rela_vaddr and rela_vaddr + rela_sz <= meta_ph["vaddr"] + meta_ph["filesz"],
+            'meta_ph["vaddr"] <= rela_vaddr and rela_vaddr + rela_sz <= meta_ph["vaddr"] + meta_ph["filesz"]',
+        )
+        check(
+            rela_vaddr + rela_sz <= dyn_ph["vaddr"] or rela_vaddr >= dyn_ph["vaddr"] + dyn_ph["filesz"],
+            "DT_RELA overlaps PT_DYNAMIC",
+        )
+        rela_foff = meta_ph["offset"] + (rela_vaddr - meta_ph["vaddr"])
+        check(rela_foff + rela_cnt * 12 <= len(elf_bytes), 'rela_foff + rela_cnt * 12 <= len(elf_bytes)')
+    else:
+        rela_foff = 0
 
     const16_pairs = 0
     rel_words = 0
@@ -332,14 +395,16 @@ def _verify_xtlib_relocation_simulation(elf_bytes: bytes) -> dict:
     for i in range(rela_cnt):
         r_off, r_info, r_add = struct.unpack_from("<III", elf_bytes, rela_foff + i * 12)
         r_type = r_info & 0xFF
+        r_sym = r_info >> 8
+        check(r_sym == 0, f"Relocation entry {i} has non-zero symbol index {r_sym}")
         if r_type in (R_XTENSA_SLOT0_ALT, R_XTENSA_SLOT0_OP):
             idx = r_off - text_vaddr
-            assert 0 <= idx <= len(text_buf) - 3
-            assert (text_buf[idx] & 0x0F) == 0x04, f"Non-CONST16 reloc at 0x{r_off:08x}"
+            check(0 <= idx <= len(text_buf) - 3, '0 <= idx <= len(text_buf) - 3')
+            check((text_buf[idx] & 0x0F) == 0x04, f"Non-CONST16 reloc at 0x{r_off:08x}")
             reg = text_buf[idx] >> 4
-            if text_vaddr <= r_add <= text_vaddr + len(text_buf):
+            if text_vaddr <= r_add < text_vaddr + len(text_buf):
                 new_target = r_add + delta_t
-            elif data_vaddr <= r_add <= data_vaddr + len(data_buf):
+            elif data_vaddr <= r_add < data_vaddr + len(data_buf):
                 new_target = r_add + delta_d
             else:
                 raise AssertionError(f"Reloc target 0x{r_add:08x} outside text/data")
@@ -349,23 +414,28 @@ def _verify_xtlib_relocation_simulation(elf_bytes: bytes) -> dict:
             if r_type == R_XTENSA_SLOT0_ALT:
                 pending_hi[reg].append((imm, new_target))
             else:
+                check(bool(pending_hi[reg]), f"Unpaired CONST16 SLOT0_OP reloc for a{reg} at 0x{r_off:08x}")
                 hi_imm, exp_target = pending_hi[reg].pop(0)
-                assert ((hi_imm << 16) | imm) == exp_target
+                check(exp_target == new_target, f"Mismatched CONST16 ALT/OP target at 0x{r_off:08x}")
+                check(((hi_imm << 16) | imm) == exp_target, '((hi_imm << 16) | imm) == exp_target')
                 const16_pairs += 1
         elif r_type == R_XTENSA_RELATIVE:
+            check(r_add == 0 and (r_off % 4) == 0, f"Invalid R_XTENSA_RELATIVE alignment/addend at 0x{r_off:08x}")
             idx = r_off - data_vaddr
-            assert 0 <= idx <= len(data_buf) - 4
+            check(0 <= idx <= phs[1]["filesz"] - 4, '0 <= idx <= phs[1]["filesz"] - 4')
             orig = struct.unpack_from("<I", data_buf, idx)[0]
-            if text_vaddr <= orig <= text_vaddr + len(text_buf):
+            if text_vaddr <= orig < text_vaddr + len(text_buf):
                 struct.pack_into("<I", data_buf, idx, orig + delta_t)
-            elif data_vaddr <= orig <= data_vaddr + len(data_buf):
+            elif data_vaddr <= orig < data_vaddr + len(data_buf):
                 struct.pack_into("<I", data_buf, idx, orig + delta_d)
             else:
                 raise AssertionError(f"RELATIVE word 0x{orig:08x} outside text/data")
             rel_words += 1
-        elif r_type != R_XTENSA_NONE:
+        elif r_type == R_XTENSA_NONE:
+            check(r_off == 0 and r_add == 0, f"Malformed non-zero R_XTENSA_NONE entry at index {i}")
+        else:
             raise AssertionError(f"Unexpected dynamic reloc type {r_type}")
-    assert all(len(q) == 0 for q in pending_hi.values()), "Unpaired CONST16 ALT reloc"
+    check(all(len(q) == 0 for q in pending_hi.values()), "Unpaired CONST16 ALT reloc")
     return {
         "dt_init": hex(tags[ELF_DT_INIT]),
         "dt_fini": hex(tags[ELF_DT_FINI]),
@@ -398,7 +468,7 @@ def synthesize_xtlib_pil_elf(raw_elf_path: Path, out_elf_path: Path) -> dict:
     sec_by_name = {s["name"]: s for s in secs if s["name"]}
 
     text_sec = sec_by_name[".text"]
-    assert text_sec["sh_addr"] == XTENSA_TEXT_VADDR
+    check(text_sec["sh_addr"] == XTENSA_TEXT_VADDR, 'text_sec["sh_addr"] == XTENSA_TEXT_VADDR')
     text_bytes = raw[text_sec["sh_offset"]: text_sec["sh_offset"] + text_sec["sh_size"]]
 
     # Resolve _pil_init, _pil_fini, pil_start and all STT_FUNC spans from .symtab
@@ -420,7 +490,7 @@ def synthesize_xtlib_pil_elf(raw_elf_path: Path, out_elf_path: Path) -> dict:
     for req in ("_pil_init", "_pil_fini", "pil_start"):
         if req not in syms:
             raise AssertionError(f"{raw_elf_path.name}: missing required PIL symbol '{req}'")
-    assert syms["pil_start"] == ehdr["e_entry"], "e_entry must equal pil_start"
+    check(syms["pil_start"] == ehdr["e_entry"], "e_entry must equal pil_start")
     func_spans.sort(key=lambda t: t[1])
     if not func_spans:
         raise AssertionError(f"{raw_elf_path.name}: no STT_FUNC spans found in .text")
@@ -447,7 +517,7 @@ def synthesize_xtlib_pil_elf(raw_elf_path: Path, out_elf_path: Path) -> dict:
     data_file_end = 0
     data_mem_end = 0
     for s in data_secs:
-        assert s["sh_addr"] >= XTENSA_DATA_VADDR
+        check(s["sh_addr"] >= XTENSA_DATA_VADDR, 's["sh_addr"] >= XTENSA_DATA_VADDR')
         rel_end = (s["sh_addr"] - XTENSA_DATA_VADDR) + s["sh_size"]
         data_mem_end = max(data_mem_end, rel_end)
         if s["sh_type"] != ELF_SHT_NOBITS:
@@ -473,7 +543,7 @@ def synthesize_xtlib_pil_elf(raw_elf_path: Path, out_elf_path: Path) -> dict:
             if r_type in (R_XTENSA_NONE, R_XTENSA_DIFF8, R_XTENSA_DIFF16, R_XTENSA_DIFF32):
                 continue
             idx = r_off - XTENSA_TEXT_VADDR
-            assert 0 <= idx <= len(text_bytes) - 3
+            check(0 <= idx <= len(text_bytes) - 3, '0 <= idx <= len(text_bytes) - 3')
             b0, b1, b2 = text_bytes[idx], text_bytes[idx + 1], text_bytes[idx + 2]
             op0 = b0 & 0x0F
             reg = b0 >> 4
@@ -488,8 +558,8 @@ def synthesize_xtlib_pil_elf(raw_elf_path: Path, out_elf_path: Path) -> dict:
                         raise AssertionError(f"Unpaired CONST16 SLOT0_OP a{reg} at 0x{r_off:08x}")
                     alt_off, hi16 = pending_alt[reg].pop(0)
                     target = (hi16 << 16) | imm16
-                    in_text = XTENSA_TEXT_VADDR <= target <= XTENSA_TEXT_VADDR + len(text_bytes)
-                    in_data = XTENSA_DATA_VADDR <= target <= XTENSA_DATA_VADDR + data_mem_end
+                    in_text = XTENSA_TEXT_VADDR <= target < XTENSA_TEXT_VADDR + len(text_bytes)
+                    in_data = XTENSA_DATA_VADDR <= target < XTENSA_DATA_VADDR + data_mem_end
                     if not (in_text or in_data):
                         raise AssertionError(
                             f"CONST16 pair 0x{alt_off:08x}/0x{r_off:08x} resolved out of segment: 0x{target:08x}"
@@ -514,9 +584,11 @@ def synthesize_xtlib_pil_elf(raw_elf_path: Path, out_elf_path: Path) -> dict:
             if r_type != R_XTENSA_32:
                 raise AssertionError(f"Unsupported {rname} reloc type {r_type} at 0x{r_off:08x}")
             rel = r_off - XTENSA_DATA_VADDR
+            check(0 <= rel <= len(data_file_bytes) - 4 and (r_off % 4) == 0,
+                  f"{rname} reloc offset 0x{r_off:08x} outside PH[1] file data or unaligned")
             word = struct.unpack_from("<I", data_file_bytes, rel)[0]
-            in_text = XTENSA_TEXT_VADDR <= word <= XTENSA_TEXT_VADDR + len(text_bytes)
-            in_data = XTENSA_DATA_VADDR <= word <= XTENSA_DATA_VADDR + data_mem_end
+            in_text = XTENSA_TEXT_VADDR <= word < XTENSA_TEXT_VADDR + len(text_bytes)
+            in_data = XTENSA_DATA_VADDR <= word < XTENSA_DATA_VADDR + data_mem_end
             if not (in_text or in_data):
                 raise AssertionError(f"{rname} pointer 0x{word:08x} at 0x{r_off:08x} outside segments")
             rela_entries.append((r_off, R_XTENSA_RELATIVE, 0))
@@ -951,11 +1023,16 @@ def main() -> int:
     ap.add_argument("--cli", required=True, help="Path to host xring-vdsp-ctl executable.")
     ap.add_argument("--llvm-root", help="Path to LLVM 18+ toolchain root.")
     ap.add_argument("--xtensa-gcc", help="Optional explicit path to xtensa-xring-vdsp-gcc.")
+    ap.add_argument(
+        "--require-xtensa",
+        action="store_true",
+        help="Fail closed if Xtensa scalar toolchain cannot be detected.",
+    )
     ap.add_argument("--work-dir", help="NVMe scratch directory.")
     args = ap.parse_args()
 
     tpl_dir = Path(__file__).resolve().parent
-    out_dir = Path(args.out_dir).resolve()
+    out_dir = validate_publish_target(Path(args.out_dir))
     cli = Path(args.cli).resolve()
     llvm_root = (
         Path(args.llvm_root)
@@ -972,12 +1049,15 @@ def main() -> int:
         if ps == "/tmp" or ps.startswith("/tmp/") or ps == "/dev/shm" or ps.startswith("/dev/shm/"):
             raise SystemExit("Refusing RAM-backed /tmp or /dev/shm; use NVMe scratch.")
 
-    out_dir.mkdir(parents=True, exist_ok=True)
     work_base.mkdir(parents=True, exist_ok=True)
 
     xtensa_tc = detect_xtensa_toolchain(args.xtensa_gcc)
+    if args.require_xtensa and xtensa_tc is None:
+        raise RuntimeError("--require-xtensa specified, but no Xtensa toolchain was detected")
     td = Path(tempfile.mkdtemp(prefix="vdsp_tpl_", dir=str(work_base)))
+    staging_dir: Path | None = None
     try:
+        staging_dir = create_staging_dir(out_dir)
         # Unequal-length build paths enforce -ffile-prefix-map / -fdebug-prefix-map determinism
         r1, sim1 = build_round(tpl_dir, td / "r1", llvm_root, xtensa_tc)
         r2, sim2 = build_round(tpl_dir, td / "r2_unequal_repro_path", llvm_root, xtensa_tc)
@@ -990,10 +1070,10 @@ def main() -> int:
             if h1 != h2:
                 raise AssertionError(f"Plugin template R1 != R2 for {name}: {h1} vs {h2}")
 
-            dst_bin = out_dir / name
+            dst_bin = staging_dir / name
             shutil.copy2(p2, dst_bin)
             if arch == "xtensa":
-                assert xtensa_tc is not None
+                check(xtensa_tc is not None, 'xtensa_tc is not None')
                 sim_meta = dict(sim2[name])
                 func_spans = sim_meta.pop("func_spans")
                 elf_sec = audit_xtensa_elf_security(
@@ -1025,25 +1105,28 @@ def main() -> int:
                     raise AssertionError(f"Plugin ELF check failed for {name}: {elf_chk}")
 
             pkg_name = (name[:-4] + ".xvdp") if name.endswith(".elf") else name.replace(".so", ".xvdp")
-            dst_pkg = out_dir / pkg_name
+            dst_pkg = staging_dir / pkg_name
             base_id = name.split("-")[0]
             pack_extra = ["--xtensa-xtlib-compat"] if arch == "xtensa" else []
             # Verify XVDP packaging itself is R1 == R2 bit-exact
             pkg_r1 = td / "pkg_r1" / pkg_name
+            pkg_r2 = td / "pkg_r2" / pkg_name
             pkg_r1.parent.mkdir(parents=True, exist_ok=True)
+            pkg_r2.parent.mkdir(parents=True, exist_ok=True)
             run_cmd([
                 cli, "plugin-pack", "--in", p1, "--out", pkg_r1,
                 "--op-id", op_id, "--name", base_id, "--arch", arch,
                 *cap_flags, *pack_extra, "--json",
             ], env)
             run_cmd([
-                cli, "plugin-pack", "--in", dst_bin, "--out", dst_pkg,
+                cli, "plugin-pack", "--in", dst_bin, "--out", pkg_r2,
                 "--op-id", op_id, "--name", base_id, "--arch", arch,
                 *cap_flags, *pack_extra, "--json",
             ], env)
-            pkg_h1, pkg_h2 = sha256_file(pkg_r1), sha256_file(dst_pkg)
+            pkg_h1, pkg_h2 = sha256_file(pkg_r1), sha256_file(pkg_r2)
             if pkg_h1 != pkg_h2:
                 raise AssertionError(f"Plugin XVDP R1 != R2 for {pkg_name}: {pkg_h1} vs {pkg_h2}")
+            shutil.copy2(pkg_r2, dst_pkg)
 
             pkg_chk = json.loads(
                 run_cmd([cli, "plugin-check", "--in", dst_pkg, "--arch", arch, "--json"], env)
@@ -1068,16 +1151,68 @@ def main() -> int:
         targets = ["ohos-aarch64", "linux-aarch64", "linux-x86_64"]
         if xtensa_tc is not None:
             targets.append("xtensa")
-        report = {
+
+        manifest_files: dict[str, str] = {}
+        for name in sorted(artifacts.keys()):
+            arep = artifacts[name]
+            manifest_files[name] = arep["so_sha256"]
+            manifest_files[arep["pkg_name"]] = arep["pkg_sha256"]
+
+        sums_path = staging_dir / "SHA256SUMS.plugins"
+        sums_lines = [f"{manifest_files[k]}  {k}" for k in sorted(manifest_files.keys())]
+        sums_path.write_text("\n".join(sums_lines) + "\n", encoding="utf-8")
+        proc_chk = subprocess.run(
+            ["sha256sum", "-c", "--quiet", sums_path.name],
+            cwd=str(staging_dir),
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        if proc_chk.returncode != 0:
+            raise AssertionError(f"SHA256SUMS.plugins verification failed:\n{proc_chk.stdout}")
+
+        plugin_manifest = {
+            "schema_version": 1,
             "passed": True,
             "xtensa_toolchain": sanitize_host_path(str(xtensa_tc)) if xtensa_tc else "XTENSA_TC=NOT_INSTALLED",
+            "xtensa_built": xtensa_tc is not None,
             "cross_targets_built": targets,
+            "expected_plugins": [p[0] for p in PLUGINS],
             "plugins_verified": len(artifacts),
+            "sha256sums_file": sums_path.name,
+            "files": manifest_files,
             "artifacts": artifacts,
         }
+        manifest_path = staging_dir / "PLUGIN-MANIFEST.json"
+        manifest_path.write_text(json.dumps(plugin_manifest, indent=2) + "\n", encoding="utf-8")
+        manifest_sha256 = sha256_file(manifest_path)
+
+        verify_dir_manifest_exact(
+            staging_dir,
+            manifest_files,
+            allowed_unhashed={manifest_path.name, sums_path.name},
+            label="vdsp_plugin_templates_staging",
+        )
+
+        report = {
+            "passed": True,
+            "xtensa_toolchain": plugin_manifest["xtensa_toolchain"],
+            "xtensa_built": plugin_manifest["xtensa_built"],
+            "cross_targets_built": targets,
+            "expected_plugins": plugin_manifest["expected_plugins"],
+            "plugins_verified": len(artifacts),
+            "manifest_file": manifest_path.name,
+            "manifest_sha256": manifest_sha256,
+            "sha256sums_file": sums_path.name,
+            "artifacts": artifacts,
+        }
+        atomic_publish_dir(staging_dir, out_dir)
+        staging_dir = None
         print(json.dumps(report, indent=2))
         return 0
     finally:
+        cleanup_staging_dir(staging_dir)
         if td.exists():
             shutil.rmtree(td)
 

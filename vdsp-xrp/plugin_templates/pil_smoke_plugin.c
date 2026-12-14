@@ -37,6 +37,8 @@ XRING_VDSP_PLUGIN_EXPORT int xring_vdsp_plugin_exec(const xring_vdsp_plugin_args
 
     if (!args || !args->in_buf || !args->out_buf)
         return XRING_VDSP_PLUGIN_ERR_INVAL;
+    if (args->aux_buf != (const uint8_t *)0 || args->aux_bytes != 0u)
+        return XRING_VDSP_PLUGIN_ERR_INVAL;
     if (args->width == 0u || args->height == 0u ||
         args->width > SMOKE_MAX_BYTES || args->height > SMOKE_MAX_BYTES)
         return XRING_VDSP_PLUGIN_ERR_RANGE;
@@ -44,7 +46,8 @@ XRING_VDSP_PLUGIN_EXPORT int xring_vdsp_plugin_exec(const xring_vdsp_plugin_args
         return XRING_VDSP_PLUGIN_ERR_RANGE;
 
     nbytes = args->width * args->height;
-    if (args->in_bytes < (size_t)nbytes || args->out_bytes < (size_t)nbytes)
+    if (args->in_bytes != (size_t)nbytes || args->out_bytes != (size_t)nbytes ||
+        args->in_bytes != args->out_bytes)
         return XRING_VDSP_PLUGIN_ERR_RANGE;
 
     if (args->in_buf != args->out_buf) {
@@ -107,32 +110,64 @@ static int pil_smoke_op_entry(xring_vdsp_pil_cmd_t *cmd)
     seed = (in_len >= 4u) ? xring_pil_rd_le32(cmd->in_data) : 0xA55A0001u;
     tag = compute_scalar_tag(cmd->in_data, in_len, seed);
 
-    if (cmd->buffer_num >= 2u && cmd->buffer_num <= XRING_VDSP_PIL_INLINE_BUF_MAX) {
-        uint32_t b0_addr = cmd->buffer[0].addr;
-        uint32_t b0_size = cmd->buffer[0].size;
-        uint32_t b1_addr = cmd->buffer[1].addr;
-        uint32_t b1_size = cmd->buffer[1].size;
-        uint32_t copy_n = (b0_size < b1_size) ? b0_size : b1_size;
-        if (copy_n > SMOKE_MAX_BYTES)
-            copy_n = SMOKE_MAX_BYTES;
-        if (!xring_pil_iova_is_safe(b0_addr, b0_size) ||
-            !xring_pil_iova_is_safe(b1_addr, b1_size)) {
+    if (cmd->buffer_num == 0u) {
+        /* Mode 1: Bufferless scalar probe (no DMA-BUF buffers attached). */
+        if (cmd->com_param.input_num != 0u || cmd->com_param.output_num != 0u) {
+            cmd->out_data_size = 0u;
             cmd->status = (uint32_t)XRING_VDSP_PLUGIN_ERR_INVAL;
             return XRING_VDSP_PLUGIN_ERR_INVAL;
         }
+    } else if (cmd->buffer_num == 2u) {
+        /* Mode 2: Dual-buffer data operation (equal-length input & output, 1..65536 bytes). */
+        uint32_t b0_flag = cmd->buffer[0].flag;
+        uint32_t b0_addr = cmd->buffer[0].addr;
+        uint32_t b0_size = cmd->buffer[0].size;
+        uint32_t b1_flag = cmd->buffer[1].flag;
+        uint32_t b1_addr = cmd->buffer[1].addr;
+        uint32_t b1_size = cmd->buffer[1].size;
         xring_vdsp_plugin_args_t pargs;
+
+        if ((b0_flag != XRING_VDSP_PIL_SRAM_FLAG_INPUT &&
+             b0_flag != XRING_VDSP_PIL_SRAM_FLAG_INOUT) ||
+            (b1_flag != XRING_VDSP_PIL_SRAM_FLAG_OUTPUT &&
+             b1_flag != XRING_VDSP_PIL_SRAM_FLAG_INOUT)) {
+            cmd->out_data_size = 0u;
+            cmd->status = (uint32_t)XRING_VDSP_PLUGIN_ERR_INVAL;
+            return XRING_VDSP_PLUGIN_ERR_INVAL;
+        }
+        if (b0_size == 0u || b1_size == 0u ||
+            b0_size != b1_size || b0_size > SMOKE_MAX_BYTES) {
+            cmd->out_data_size = 0u;
+            cmd->status = (uint32_t)XRING_VDSP_PLUGIN_ERR_RANGE;
+            return XRING_VDSP_PLUGIN_ERR_RANGE;
+        }
+        if (!xring_pil_iova_is_safe(b0_addr, b0_size) ||
+            !xring_pil_iova_is_safe(b1_addr, b1_size)) {
+            cmd->out_data_size = 0u;
+            cmd->status = (uint32_t)XRING_VDSP_PLUGIN_ERR_INVAL;
+            return XRING_VDSP_PLUGIN_ERR_INVAL;
+        }
         pargs.in_buf    = (const uint8_t *)(uintptr_t)b0_addr;
         pargs.in_bytes  = (size_t)b0_size;
         pargs.out_buf   = (uint8_t *)(uintptr_t)b1_addr;
         pargs.out_bytes = (size_t)b1_size;
         pargs.aux_buf   = (const uint8_t *)0;
         pargs.aux_bytes = 0u;
-        pargs.width     = copy_n;
+        pargs.width     = b0_size;
         pargs.height    = 1u;
         pargs.stride    = 0u;
         pargs.param0    = seed;
         pargs.param1    = 0u;
         rc = xring_vdsp_plugin_exec(&pargs);
+        if (rc != XRING_VDSP_PLUGIN_ERR_OK) {
+            cmd->out_data_size = 0u;
+            cmd->status = (uint32_t)rc;
+            return rc;
+        }
+    } else {
+        cmd->out_data_size = 0u;
+        cmd->status = (uint32_t)XRING_VDSP_PLUGIN_ERR_INVAL;
+        return XRING_VDSP_PLUGIN_ERR_INVAL;
     }
 
     const xring_vdsp_plugin_desc_t *desc = xring_vdsp_plugin_get_desc();

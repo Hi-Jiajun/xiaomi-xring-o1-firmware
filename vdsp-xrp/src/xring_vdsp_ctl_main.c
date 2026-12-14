@@ -80,22 +80,22 @@ static void print_usage(void)
         "                --gen-preset identity|warm|cool|mono [--src-dim N])\n"
         "               --out <file> --out-format cube|tile8x8|bin\n"
         "               [--dim N] [--layout cube|tile8x8] [--sample-fmt u8|u16|f32]\n"
-        "               [--interp trilinear|tetrahedral] [--json]\n"
+        "               [--interp trilinear|tetrahedral] [--force] [--json]\n"
         "  lut-apply    --lut <file> [--lut-format auto|cube|tile8x8|bin]\n"
         "               (--in <rgb8_raw> | --gen-test-frame WxH)\n"
         "               --out <rgb8_raw> [--interp trilinear|tetrahedral]\n"
-        "               [--fixed] [--ref <rgb8_raw>] [--compare-fixed] [--json]\n"
+        "               [--fixed] [--ref <rgb8_raw>] [--compare-fixed] [--force] [--json]\n"
         "  rpmsg-inspect --in <file> [--format auto|wire16|frame] [--json]\n"
         "  rpmsg-encode  --out <file> [--format frame|wire16] [--channel 0..15]\n"
         "                [--seq N] [--dir req|resp] --pid P --tid T --cmd C\n"
-        "                --msg-id M [--payload-hex HEX] [--json]\n"
+        "                --msg-id M [--payload-hex HEX] [--force] [--json]\n"
         "  plugin-check  --in <file> [--format auto|elf|pkg]\n"
         "                [--arch any|xtensa|aarch64|x86_64] [--max-pool-kb N]\n"
         "                [--allow-xtensa-legacy-wx] [--xtensa-xtlib-compat] [--json]\n"
         "  plugin-pack   --in <elf> --out <pkg> --op-id <hex> --name <id>\n"
         "                [--arch xtensa|aarch64|x86_64] [--max-scratch-kb N]\n"
         "                [--max-pool-kb N] [--cap-lut3d] [--cap-denoise]\n"
-        "                [--xtensa-xtlib-compat] [--json]\n"
+        "                [--xtensa-xtlib-compat] [--force] [--json]\n"
         "  probe-dev     [--dev <path>] [--mdr-dev <path>] [--mock] [--json]\n"
         "  handshake     [--dev <path>] [--priority <0..3>] [--timeout-ms <ms>]\n"
         "                [--mock [--mock-timeout [--mock-cancel-busy]]] [--json]\n"
@@ -104,11 +104,14 @@ static void print_usage(void)
         "                [--seed <u32> | --kernel-args <W,H,S,P0,P1>]\n"
         "                [--in <file>] [--out <file>] [--out-size <bytes>] [--aux <file>]\n"
         "                [--skip-handshake] [--no-exec] [--no-unload] [--skip-precheck]\n"
-        "                [--mock [--mock-timeout]] [--json]\n"
+        "                [--force] [--mock [--mock-timeout]] [--json]\n"
         "  submit-xrp    [--dev <path>] [--heap <path>] [--nsid <hex16>]\n"
         "                --in <file> [--out <file>] [--out-size <bytes>]\n"
-        "                [--priority <0..3>] [--op-id <hex>] [--cmd-type <n>]\n"
-        "                [--timeout-ms <ms>] [--mock [--mock-timeout [--mock-cancel-busy]]] [--json]\n"
+        "                [--priority <0..3>] [--op-id <hex>] [--cmd-type 0x00]\n"
+        "                [--timeout-ms <ms>] [--open-diag-backend] [--force]\n"
+        "                [--mock [--mock-timeout [--mock-cancel-busy]] [--mock-strict-sram]]\n"
+        "                [--json]\n"
+        "                (open-diagnostic loopback only; use handshake/pil-run for stock sram.bin)\n"
         "  selftest      [--json]\n",
         stdout);
 }
@@ -319,10 +322,13 @@ static int cmd_lut_convert(int argc, char **argv)
     xring_vdsp_lut_layout_t bin_layout = XRING_LUT_LAYOUT_TILE_8X8_64;
     xring_vdsp_lut_sample_fmt_t sfmt = XRING_LUT_FMT_RGB16_U16;
     xring_vdsp_lut_interp_t interp = XRING_LUT_INTERP_TETRAHEDRAL;
+    bool force_overwrite = false;
     bool json_out = false;
     xring_vdsp_lut3d_t lut, work_lut;
     xring_vdsp_lut_info_t src_info;
     const xring_vdsp_lut3d_t *emit_src = NULL;
+    xring_vdsp_write_opts_t wopts;
+    const char *prot_inputs[1];
     uint8_t *out_buf = NULL;
     size_t out_len = 0u;
     int i, rc;
@@ -363,6 +369,9 @@ static int cmd_lut_convert(int argc, char **argv)
             if (parse_interp(argv[++i], &interp) != 0) {
                 fprintf(stderr, "error: invalid --interp\n"); return 2;
             }
+        } else if (strcmp(argv[i], "--force") == 0) {
+            if (force_overwrite) { fprintf(stderr, "error: duplicate --force\n"); return 2; }
+            force_overwrite = true;
         } else if (strcmp(argv[i], "--json") == 0) {
             json_out = true;
         } else {
@@ -464,7 +473,15 @@ static int cmd_lut_convert(int argc, char **argv)
         return 1;
     }
 
-    rc = xring_vdsp_write_file_atomic(out_path, out_buf, out_len);
+    memset(&wopts, 0, sizeof(wopts));
+    wopts.flags = force_overwrite ? XRING_VDSP_WRITE_FLAG_FORCE : 0u;
+    if (in_path) {
+        prot_inputs[0] = in_path;
+        wopts.protected_inputs = prot_inputs;
+        wopts.protected_input_count = 1u;
+    }
+
+    rc = xring_vdsp_write_file_safe(out_path, out_buf, out_len, &wopts);
     if (rc != 0) {
         fprintf(stderr, "error: write '%s' failed: %s\n", out_path, xring_vdsp_strerror(rc));
         free(out_buf);
@@ -537,11 +554,15 @@ static int cmd_lut_apply(int argc, char **argv)
     xring_vdsp_lut_interp_t interp = XRING_LUT_INTERP_TETRAHEDRAL;
     bool use_fixed = false;
     bool compare_fixed = false;
+    bool force_overwrite = false;
     bool json_out = false;
     uint8_t *lbuf = NULL, *in_rgb = NULL, *out_rgb = NULL, *ref_rgb = NULL;
     size_t llen = 0u, in_len = 0u, ref_len = 0u, pixels = 0u;
     xring_vdsp_lut3d_t lut;
     xring_vdsp_lut_metrics_t metrics;
+    xring_vdsp_write_opts_t wopts;
+    const char *prot_inputs[3];
+    size_t prot_cnt = 0u;
     bool has_metrics = false;
     int i, rc;
 
@@ -570,6 +591,9 @@ static int cmd_lut_apply(int argc, char **argv)
             use_fixed = true;
         } else if (strcmp(argv[i], "--compare-fixed") == 0) {
             compare_fixed = true;
+        } else if (strcmp(argv[i], "--force") == 0) {
+            if (force_overwrite) { fprintf(stderr, "error: duplicate --force\n"); return 2; }
+            force_overwrite = true;
         } else if (strcmp(argv[i], "--json") == 0) {
             json_out = true;
         } else {
@@ -691,7 +715,15 @@ static int cmd_lut_apply(int argc, char **argv)
         has_metrics = true;
     }
 
-    rc = xring_vdsp_write_file_atomic(out_path, out_rgb, in_len);
+    prot_inputs[prot_cnt++] = lut_path;
+    if (in_path)  prot_inputs[prot_cnt++] = in_path;
+    if (ref_path) prot_inputs[prot_cnt++] = ref_path;
+    memset(&wopts, 0, sizeof(wopts));
+    wopts.flags = force_overwrite ? XRING_VDSP_WRITE_FLAG_FORCE : 0u;
+    wopts.protected_inputs = prot_inputs;
+    wopts.protected_input_count = prot_cnt;
+
+    rc = xring_vdsp_write_file_safe(out_path, out_rgb, in_len, &wopts);
     if (rc != 0) {
         fprintf(stderr, "error: write output frame failed: %s\n", xring_vdsp_strerror(rc));
         free(out_rgb); free(in_rgb); xring_vdsp_lut3d_free(&lut);
@@ -847,10 +879,12 @@ static int cmd_rpmsg_encode(int argc, char **argv)
     uint8_t payload[XRING_RPMSG_MAX_PAYLOAD_BYTES];
     size_t plen = 0u;
     bool has_pid = false, has_tid = false, has_cmd = false, has_mid = false;
+    bool force_overwrite = false;
     bool json_out = false;
     uint8_t out_buf[XRING_RPMSG_FRAME_MAX_BYTES];
     size_t out_len = 0u;
     xring_rpmsg_npu_hdr_t nhdr;
+    xring_vdsp_write_opts_t wopts;
     int i, rc;
 
     for (i = 0; i < argc; ++i) {
@@ -899,6 +933,9 @@ static int cmd_rpmsg_encode(int argc, char **argv)
                 fprintf(stderr, "error: invalid --payload-hex\n");
                 return 2;
             }
+        } else if (strcmp(argv[i], "--force") == 0) {
+            if (force_overwrite) { fprintf(stderr, "error: duplicate --force\n"); return 2; }
+            force_overwrite = true;
         } else if (strcmp(argv[i], "--json") == 0) {
             json_out = true;
         } else {
@@ -929,7 +966,10 @@ static int cmd_rpmsg_encode(int argc, char **argv)
         return 1;
     }
 
-    rc = xring_vdsp_write_file_atomic(out_path, out_buf, out_len);
+    memset(&wopts, 0, sizeof(wopts));
+    wopts.flags = force_overwrite ? XRING_VDSP_WRITE_FLAG_FORCE : 0u;
+
+    rc = xring_vdsp_write_file_safe(out_path, out_buf, out_len, &wopts);
     if (rc != 0) {
         fprintf(stderr, "error: write failed: %s\n", xring_vdsp_strerror(rc));
         return 2;
@@ -1082,11 +1122,14 @@ static int cmd_plugin_pack(int argc, char **argv)
     uint32_t pool_kb = 4096u;
     uint16_t flags = XRING_VDSP_PKG_FLAG_STRICT_WX;
     bool xtensa_xtlib_compat = false;
+    bool force_overwrite = false;
     bool json_out = false;
     uint8_t *elf_buf = NULL, *pkg_buf = NULL;
     size_t elf_len = 0u, pkg_len = 0u;
     xring_vdsp_elf_report_t erep;
     xring_vdsp_pkg_spec_t spec;
+    xring_vdsp_write_opts_t wopts;
+    const char *prot_inputs[1];
     int i, rc;
 
     for (i = 0; i < argc; ++i) {
@@ -1119,6 +1162,9 @@ static int cmd_plugin_pack(int argc, char **argv)
             flags |= XRING_VDSP_PKG_FLAG_CAP_DENOISE;
         } else if (strcmp(argv[i], "--xtensa-xtlib-compat") == 0) {
             xtensa_xtlib_compat = true;
+        } else if (strcmp(argv[i], "--force") == 0) {
+            if (force_overwrite) { fprintf(stderr, "error: duplicate --force\n"); return 2; }
+            force_overwrite = true;
         } else if (strcmp(argv[i], "--json") == 0) {
             json_out = true;
         } else {
@@ -1182,7 +1228,13 @@ static int cmd_plugin_pack(int argc, char **argv)
         return 1;
     }
 
-    rc = xring_vdsp_write_file_atomic(out_path, pkg_buf, pkg_len);
+    prot_inputs[0] = in_path;
+    memset(&wopts, 0, sizeof(wopts));
+    wopts.flags = force_overwrite ? XRING_VDSP_WRITE_FLAG_FORCE : 0u;
+    wopts.protected_inputs = prot_inputs;
+    wopts.protected_input_count = 1u;
+
+    rc = xring_vdsp_write_file_safe(out_path, pkg_buf, pkg_len, &wopts);
     if (rc != 0) {
         fprintf(stderr, "error: write '%s' failed: %s\n", out_path, xring_vdsp_strerror(rc));
         free(pkg_buf);
@@ -1459,14 +1511,20 @@ static void print_submit_xrp_json(
     else
         fputs("null", stdout);
     printf(",\"cancel_status\":%u,\"cancel_busy\":%s,\"drain_completed\":%s,"
-           "\"unmap_deferred_to_release\":%s,\"exception_active\":%s,\"eintr_retries\":%u},"
-           "\"ioctls\":{\"heap_alloc_cmd\":\"0x%08x\",\"dmabuf_sync_cmd\":\"0x%08x\","
-           "\"map_cmd\":\"0x%08x\",\"unmap_cmd\":\"0x%08x\","
-           "\"enqueue_cmd\":\"0x%08x\",\"wait_cmd\":\"0x%08x\",\"cancel_cmd\":\"0x%08x\"}}\n",
+           "\"unmap_deferred_to_release\":%s,\"deferred_release_pending\":%s,"
+           "\"deferred_pending_count\":%u,\"cleanup_error_code\":%d,\"cleanup_stage\":",
            rep->cancel_status,
            rep->cancel_busy ? "true" : "false",
            rep->drain_completed ? "true" : "false",
            rep->unmap_deferred_to_release ? "true" : "false",
+           rep->deferred_release_pending ? "true" : "false",
+           rep->deferred_pending_count,
+           rep->cleanup_error_code);
+    print_json_escaped(rep->cleanup_stage[0] ? rep->cleanup_stage : "none");
+    printf(",\"exception_active\":%s,\"eintr_retries\":%u},"
+           "\"ioctls\":{\"heap_alloc_cmd\":\"0x%08x\",\"dmabuf_sync_cmd\":\"0x%08x\","
+           "\"map_cmd\":\"0x%08x\",\"unmap_cmd\":\"0x%08x\","
+           "\"enqueue_cmd\":\"0x%08x\",\"wait_cmd\":\"0x%08x\",\"cancel_cmd\":\"0x%08x\"}}\n",
            rep->exception_active ? "true" : "false",
            rep->eintr_retries,
            XRING_VDSP_DMA_HEAP_IOC_ALLOC,
@@ -1493,7 +1551,10 @@ static int cmd_submit_xrp(int argc, char **argv)
     uint32_t out_size_opt = 0u;
     bool has_priority = false, has_op_id = false, has_cmd_type = false;
     bool has_timeout = false, has_out_size = false;
-    bool use_mock = false, mock_timeout = false, mock_cancel_busy = false, json_out = false;
+    bool force_overwrite = false;
+    bool allow_open_diag_backend = false;
+    bool use_mock = false, mock_timeout = false, mock_cancel_busy = false;
+    bool mock_strict_sram = false, json_out = false;
     uint8_t *in_buf = NULL;
     uint8_t *out_buf = NULL;
     size_t in_len = 0u, out_cap = 0u;
@@ -1501,6 +1562,8 @@ static int cmd_submit_xrp(int argc, char **argv)
     xring_vdsp_dev_ops_t mops;
     xring_vdsp_submit_req_t sreq;
     xring_vdsp_submit_report_t srep;
+    xring_vdsp_write_opts_t wopts;
+    const char *prot_inputs[1];
     int i, rc;
 
     memset(nsid, 0, sizeof(nsid));
@@ -1602,6 +1665,12 @@ static int cmd_submit_xrp(int argc, char **argv)
             mock_timeout = true;
         } else if (strcmp(argv[i], "--mock-cancel-busy") == 0 && !mock_cancel_busy) {
             mock_cancel_busy = true;
+        } else if (strcmp(argv[i], "--mock-strict-sram") == 0 && !mock_strict_sram) {
+            mock_strict_sram = true;
+        } else if (strcmp(argv[i], "--open-diag-backend") == 0 && !allow_open_diag_backend) {
+            allow_open_diag_backend = true;
+        } else if (strcmp(argv[i], "--force") == 0 && !force_overwrite) {
+            force_overwrite = true;
         } else if (strcmp(argv[i], "--json") == 0 && !json_out) {
             json_out = true;
         } else {
@@ -1620,6 +1689,28 @@ static int cmd_submit_xrp(int argc, char **argv)
     }
     if (mock_cancel_busy && (!use_mock || !mock_timeout)) {
         fprintf(stderr, "error: --mock-cancel-busy requires --mock and --mock-timeout\n");
+        return 2;
+    }
+    if (mock_strict_sram && !use_mock) {
+        fprintf(stderr, "error: --mock-strict-sram requires --mock\n");
+        return 2;
+    }
+    if (XRING_VDSP_CMD_TYPE_IS_STOCK_SRAM(cmd_type)) {
+        fprintf(stderr,
+                "error: submit-xrp is restricted to independent open-diagnostic protocol (cmd_type=0x00); "
+                "stock sram.bin cmd_type 0x%02x must use '%s'\n",
+                cmd_type,
+                (cmd_type == XRING_VDSP_CMD_TYPE_HANDSHAKE_REQ ||
+                 cmd_type == XRING_VDSP_CMD_TYPE_HANDSHAKE_RESP)
+                    ? "xring-vdsp-ctl handshake"
+                    : "xring-vdsp-ctl pil-run");
+        return 2;
+    }
+    if (cmd_type != XRING_VDSP_CMD_TYPE_OPEN_DIAG) {
+        fprintf(stderr,
+                "error: submit-xrp only supports independent open-diagnostic cmd_type=0x00 (got 0x%02x); "
+                "use 'handshake' or 'pil-run' for stock sram.bin protocol\n",
+                cmd_type);
         return 2;
     }
 
@@ -1660,6 +1751,7 @@ static int cmd_submit_xrp(int argc, char **argv)
     sreq.cmd_type = cmd_type;
     sreq.timeout_ms = timeout_ms;
     sreq.allow_stock_op_id = false;
+    sreq.allow_open_diag_on_posix = allow_open_diag_backend;
     sreq.in_data = in_buf;
     sreq.in_len = in_len;
     sreq.out_data = out_buf;
@@ -1678,6 +1770,7 @@ static int cmd_submit_xrp(int argc, char **argv)
             mock.heap_path = heap_path;
         mock.inject_timeout = mock_timeout;
         mock.inject_cancel_busy = mock_cancel_busy;
+        mock.strict_sram_cmd_dispatch = mock_strict_sram;
         mock.inject_dirty_dmabuf_byte = 0xA5u;
         xring_vdsp_mock_dev_ops(&mock, &mops);
         sreq.ops = &mops;
@@ -1689,7 +1782,8 @@ static int cmd_submit_xrp(int argc, char **argv)
         bool unmap_clean = (srep.map_count == srep.unmap_count) ||
                            (srep.unmap_deferred_to_release &&
                             mock.mapped_dmabufs == 0 &&
-                            mock.kernel_release_unmaps >= (uint64_t)srep.map_count);
+                            (uint64_t)srep.unmap_count + mock.kernel_release_unmaps >=
+                                (uint64_t)srep.map_count);
         bool clean = (mock.open_queue_fds == 0 &&
                       mock.open_mdr_fds == 0 &&
                       mock.open_heap_fds == 0 &&
@@ -1697,9 +1791,11 @@ static int cmd_submit_xrp(int argc, char **argv)
                       mock.mapped_dmabufs == 0 &&
                       mock.cpu_mapped_dmabufs == 0 &&
                       mock.active_tasks == 0 &&
+                      mock.deferred_reclaim_pending == 0 &&
                       mock.sync_before_map_violations == 0u &&
                       mock.close_while_mapped_violations == 0u &&
                       mock.close_while_cpu_mapped_violations == 0u &&
+                      mock.unmap_while_pil_loaded_violations == 0u &&
                       mock.smmu_prefetch_guard_violations == 0u &&
                       mock.tail_guard_nonzero_violations == 0u &&
                       unmap_clean);
@@ -1713,7 +1809,13 @@ static int cmd_submit_xrp(int argc, char **argv)
     }
 
     if (rc == 0 && out_path && srep.out_bytes > 0u) {
-        int wrc = xring_vdsp_write_file_atomic(out_path, out_buf, srep.out_bytes);
+        int wrc;
+        prot_inputs[0] = in_path;
+        memset(&wopts, 0, sizeof(wopts));
+        wopts.flags = force_overwrite ? XRING_VDSP_WRITE_FLAG_FORCE : 0u;
+        wopts.protected_inputs = prot_inputs;
+        wopts.protected_input_count = 1u;
+        wrc = xring_vdsp_write_file_safe(out_path, out_buf, srep.out_bytes, &wopts);
         if (wrc != 0) {
             rc = wrc;
             srep.submitted_ok = false;
@@ -1740,9 +1842,17 @@ static int cmd_submit_xrp(int argc, char **argv)
     free(in_buf);
 
     if (rc != 0) {
-        fprintf(stderr, "error: submit-xrp '%s' failed at %s (%d: %s)\n",
-                dev_path, srep.stage[0] ? srep.stage : "submit",
-                rc, xring_vdsp_strerror(rc));
+        if (rc == -EOPNOTSUPP && strcmp(srep.stage, "backend_compat") == 0) {
+            fprintf(stderr,
+                    "error: submit-xrp '%s' refused incompatible stock/unconfirmed backend at %s (%d: %s); "
+                    "use 'handshake' or 'pil-run' for stock sram.bin, or pass --open-diag-backend only for "
+                    "compatible open-diagnostic firmware\n",
+                    dev_path, srep.stage, rc, xring_vdsp_strerror(rc));
+        } else {
+            fprintf(stderr, "error: submit-xrp '%s' failed at %s (%d: %s)\n",
+                    dev_path, srep.stage[0] ? srep.stage : "submit",
+                    rc, xring_vdsp_strerror(rc));
+        }
         return 1;
     }
     return 0;
@@ -2008,11 +2118,17 @@ static void print_pil_run_json(
     else
         fputs("null", stdout);
     printf(",\"cancel_status\":%u,\"cancel_busy\":%s,\"drain_completed\":%s,"
-           "\"unmap_deferred_to_release\":%s,\"exception_active\":%s,\"eintr_retries\":%u}}\n",
+           "\"unmap_deferred_to_release\":%s,\"deferred_release_pending\":%s,"
+           "\"deferred_pending_count\":%u,\"cleanup_error_code\":%d,\"cleanup_stage\":",
            rep->cancel_status,
            rep->cancel_busy ? "true" : "false",
            rep->drain_completed ? "true" : "false",
            rep->unmap_deferred_to_release ? "true" : "false",
+           rep->deferred_release_pending ? "true" : "false",
+           rep->deferred_pending_count,
+           rep->cleanup_error_code);
+    print_json_escaped(rep->cleanup_stage[0] ? rep->cleanup_stage : "none");
+    printf(",\"exception_active\":%s,\"eintr_retries\":%u}}\n",
            rep->exception_active ? "true" : "false",
            rep->eintr_retries);
 }
@@ -2035,6 +2151,7 @@ static int cmd_pil_run(int argc, char **argv)
     bool has_entry = false, has_priority = false, has_timeout = false;
     bool has_seed = false, has_kernel_args = false, has_out_size = false;
     bool skip_handshake = false, skip_exec = false, skip_unload = false, skip_precheck = false;
+    bool force_overwrite = false;
     bool use_mock = false, mock_timeout = false, json_out = false;
     uint8_t *elf_buf = NULL, *in_buf = NULL, *out_buf = NULL, *aux_buf = NULL;
     size_t elf_len = 0u, in_len = 0u, out_cap = 0u, aux_len = 0u;
@@ -2042,6 +2159,9 @@ static int cmd_pil_run(int argc, char **argv)
     xring_vdsp_dev_ops_t mops;
     xring_vdsp_pil_run_req_t preq;
     xring_vdsp_pil_run_report_t prep;
+    xring_vdsp_write_opts_t wopts;
+    const char *prot_inputs[3];
+    size_t prot_cnt = 0u;
     int i, rc;
 
     memset(&preq, 0, sizeof(preq));
@@ -2169,6 +2289,8 @@ static int cmd_pil_run(int argc, char **argv)
             use_mock = true;
         } else if (strcmp(argv[i], "--mock-timeout") == 0 && !mock_timeout) {
             mock_timeout = true;
+        } else if (strcmp(argv[i], "--force") == 0 && !force_overwrite) {
+            force_overwrite = true;
         } else if (strcmp(argv[i], "--json") == 0 && !json_out) {
             json_out = true;
         } else {
@@ -2355,7 +2477,8 @@ static int cmd_pil_run(int argc, char **argv)
         bool unmap_clean = (prep.map_count == prep.unmap_count) ||
                            (prep.unmap_deferred_to_release &&
                             mock.mapped_dmabufs == 0 &&
-                            mock.kernel_release_unmaps >= (uint64_t)prep.map_count);
+                            (uint64_t)prep.unmap_count + mock.kernel_release_unmaps >=
+                                (uint64_t)prep.map_count);
         bool clean = (mock.open_queue_fds == 0 &&
                       mock.open_mdr_fds == 0 &&
                       mock.open_heap_fds == 0 &&
@@ -2364,9 +2487,11 @@ static int cmd_pil_run(int argc, char **argv)
                       mock.cpu_mapped_dmabufs == 0 &&
                       mock.active_tasks == 0 &&
                       mock.loaded_pil_slots == 0 &&
+                      mock.deferred_reclaim_pending == 0 &&
                       mock.sync_before_map_violations == 0u &&
                       mock.close_while_mapped_violations == 0u &&
                       mock.close_while_cpu_mapped_violations == 0u &&
+                      mock.unmap_while_pil_loaded_violations == 0u &&
                       mock.smmu_prefetch_guard_violations == 0u &&
                       mock.tail_guard_nonzero_violations == 0u &&
                       unmap_clean);
@@ -2380,7 +2505,15 @@ static int cmd_pil_run(int argc, char **argv)
     }
 
     if (rc == 0 && out_path && prep.out_bytes > 0u) {
-        int wrc = xring_vdsp_write_file_atomic(out_path, out_buf, prep.out_bytes);
+        int wrc;
+        prot_inputs[prot_cnt++] = elf_path;
+        if (in_path)  prot_inputs[prot_cnt++] = in_path;
+        if (aux_path) prot_inputs[prot_cnt++] = aux_path;
+        memset(&wopts, 0, sizeof(wopts));
+        wopts.flags = force_overwrite ? XRING_VDSP_WRITE_FLAG_FORCE : 0u;
+        wopts.protected_inputs = prot_inputs;
+        wopts.protected_input_count = prot_cnt;
+        wrc = xring_vdsp_write_file_safe(out_path, out_buf, prep.out_bytes, &wopts);
         if (wrc != 0) {
             rc = wrc;
             prep.run_ok = false;

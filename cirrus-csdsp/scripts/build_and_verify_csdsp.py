@@ -25,6 +25,19 @@ from pathlib import Path
 
 sys.dont_write_bytecode = True
 
+REPO_SCRIPTS_DIR = Path(__file__).resolve().parent.parent.parent / "scripts"
+if str(REPO_SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(REPO_SCRIPTS_DIR))
+
+from publish_staging import (  # noqa: E402
+    atomic_publish_dir,
+    cleanup_staging_dir,
+    create_staging_dir,
+    validate_publish_target,
+    verify_dir_manifest_exact,
+    verify_stage_artifact_manifest,
+)
+
 FORBIDDEN_OBJ_UNDEF_SYMS = {
     "fchmod", "fchmodat", "chmod",
     "abort", "__assert_fail", "__assert_rtn",
@@ -737,7 +750,7 @@ def main() -> int:
 
     mod_dir = Path(__file__).resolve().parent.parent
     repo_root = mod_dir.parent
-    out_dir = Path(args.out_dir).resolve()
+    out_dir = validate_publish_target(Path(args.out_dir))
     work_base = (
         Path(args.work_dir).resolve()
         if args.work_dir
@@ -748,7 +761,6 @@ def main() -> int:
         if ps == "/tmp" or ps.startswith("/tmp/") or ps == "/dev/shm" or ps.startswith("/dev/shm/"):
             raise SystemExit("Refusing RAM-backed /tmp or /dev/shm; use NVMe scratch.")
 
-    out_dir.mkdir(parents=True, exist_ok=True)
     work_base.mkdir(parents=True, exist_ok=True)
 
     llvm_root, musl_inc_flags, libc_so, builtins = resolve_ohos_toolchain(args)
@@ -762,7 +774,10 @@ def main() -> int:
     )
 
     td = Path(tempfile.mkdtemp(prefix="csdsp_gate_", dir=str(work_base)))
+    staging_dir: Path | None = None
     try:
+        staging_dir = create_staging_dir(out_dir)
+
         # L2a: Repo-wide hygiene + DCO gate + negative mutation self-test
         hyg_cmd: list[str | Path] = [
             sys.executable, "-B",
@@ -783,16 +798,16 @@ def main() -> int:
 
         # L1: Host 6-mode + pattern-init + 5x TSan stress + standalone Makefile check
         l1_results, l1_log, l1_meta = run_l1_host_suite(repo_root, td, args.tsan_runs, args.jobs)
-        (out_dir / "L1-host-6mode-pattern-init.log").write_text(l1_log, encoding="utf-8")
+        (staging_dir / "L1-host-6mode-pattern-init.log").write_text(l1_log, encoding="utf-8")
 
-        # L2b: Dual-pass deterministic R1 == R2 cross-build (2 parallel rounds)
+        # L2b: Dual-pass deterministic R1 == R2 cross-build (2 parallel rounds, unequal paths)
         with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
             f1 = ex.submit(
                 build_targets_round, repo_root, td / "r1",
                 llvm_root, musl_inc_flags, libc_so, builtins,
             )
             f2 = ex.submit(
-                build_targets_round, repo_root, td / "r2",
+                build_targets_round, repo_root, td / "r2_unequal_repro_path",
                 llvm_root, musl_inc_flags, libc_so, builtins,
             )
             r1 = f1.result()
@@ -824,7 +839,7 @@ def main() -> int:
             h1, h2 = sha256_file(p1), sha256_file(p2)
             if h1 != h2:
                 raise AssertionError(f"Clean R1 != R2 for {name}: {h1} vs {h2}")
-            dst = out_dir / name
+            dst = staging_dir / name
             shutil.copy2(p2, dst)
             os.chmod(dst, 0o755 if kind in {"exec", "shared"} else 0o644)
             if kind == "archive":
@@ -841,42 +856,100 @@ def main() -> int:
 
         # L2c: Dual-pass deterministic example .bin / .wmfw synthesis (outside repo!)
         fw_reports = generate_example_fw_r1_r2(
-            out_dir / "xring-csdsp-ctl-linux-x86_64",
+            staging_dir / "xring-csdsp-ctl-linux-x86_64",
             mod_dir / "presets",
             td,
-            out_dir,
+            staging_dir,
         )
         l2_lines.append("\n=== L2 DUAL-PASS EXAMPLE FIRMWARE R1 == R2 (4 ARTIFACTS) ===")
         for fname, frep in fw_reports.items():
             sha_lines.append(f"{frep['sha256']}  {fname}")
             l2_lines.append(json.dumps(frep, indent=2))
 
-        (out_dir / "SHA256SUMS").write_text("\n".join(sha_lines) + "\n", encoding="utf-8")
-        run_cmd(["sha256sum", "-c", "--quiet", "SHA256SUMS"], env=det_env(td / "env_sha"), cwd=out_dir)
-        l2_lines.append(f"\nLC_ALL=C sha256sum -c --quiet SHA256SUMS: PASS ({len(sha_lines)}/{len(sha_lines)})")
-        (out_dir / "L2-build-elf-hygiene.log").write_text("\n".join(l2_lines) + "\n", encoding="utf-8")
+        prod_files: dict[str, str] = {}
+        for ln in sha_lines:
+            digest, rel = ln.split("  ", 1)
+            prod_files[rel] = digest
 
-        # L3: Static, dynamic .so, and ASan CLI E2E + optional read-only stock header check
+        (staging_dir / "SHA256SUMS").write_text("\n".join(sha_lines) + "\n", encoding="utf-8")
+        run_cmd(["sha256sum", "-c", "--quiet", "SHA256SUMS"], env=det_env(td / "env_sha"), cwd=staging_dir)
+        l2_lines.append(f"\nLC_ALL=C sha256sum -c --quiet SHA256SUMS: PASS ({len(sha_lines)}/{len(sha_lines)})")
+        (staging_dir / "L2-build-elf-hygiene.log").write_text("\n".join(l2_lines) + "\n", encoding="utf-8")
+
+        prod_manifest = {
+            "schema_version": 1,
+            "passed": True,
+            "station": "F-1",
+            "classification": "PRODUCTION_FORMAL_DELIVERY",
+            "sha256sums_file": "SHA256SUMS",
+            "sha256sums_count": len(sha_lines),
+            "production_elf_artifacts": sorted(reports.keys()),
+            "production_example_artifacts": sorted(fw_reports.keys()),
+            "files": prod_files,
+        }
+        prod_manifest_path = staging_dir / "PRODUCTION-MANIFEST.json"
+        prod_manifest_path.write_text(json.dumps(prod_manifest, indent=2) + "\n", encoding="utf-8")
+        prod_manifest_sha256 = sha256_file(prod_manifest_path)
+
+        staging_unhashed_pre_l3 = {
+            "PRODUCTION-MANIFEST.json",
+            "SHA256SUMS",
+            "L1-host-6mode-pattern-init.log",
+            "L2-build-elf-hygiene.log",
+        }
+        verify_stage_artifact_manifest(
+            prod_manifest_path,
+            staging_dir,
+            expected_manifest_sha256=prod_manifest_sha256,
+            allowed_unhashed=staging_unhashed_pre_l3,
+            label="csdsp_pre_l3_prod_manifest",
+        )
+
+        # L3: Static, dynamic .so, and ASan CLI E2E strictly consuming current-round staging manifest
+        manifest_l3_flags: list[str | Path] = [
+            "--artifacts-dir", staging_dir,
+            "--prod-manifest", prod_manifest_path,
+            "--expected-prod-manifest-sha256", prod_manifest_sha256,
+        ]
         stock_flags: list[str] = []
         for sd in args.stock_dir:
             stock_flags.extend(["--stock-dir", sd])
 
+        l3_prod_work = td / "l3_prod"
+        l3_prod_work.mkdir(parents=True, exist_ok=True)
+        sentinel_file = l3_prod_work / "KEEP_SENTINEL.txt"
+        sentinel_nested = l3_prod_work / "keep_nested" / "inner.txt"
+        sentinel_nested.parent.mkdir(parents=True, exist_ok=True)
+        sentinel_file.write_bytes(b"csdsp-workdir-sentinel-must-survive\n")
+        sentinel_nested.write_bytes(b"csdsp-nested-sentinel-must-survive\n")
+        sentinel_stat_before = (sentinel_file.stat().st_dev, sentinel_file.stat().st_ino)
+
         l3_prod = run_cmd(
             [
-                sys.executable, mod_dir / "tests/test_csdsp_l3_e2e.py",
-                "--bin", out_dir / "xring-csdsp-ctl-linux-x86_64",
+                sys.executable, "-B", mod_dir / "tests/test_csdsp_l3_e2e.py",
+                "--bin", staging_dir / "xring-csdsp-ctl-linux-x86_64",
                 "--presets-dir", mod_dir / "presets",
-                "--work-dir", td / "l3_prod",
+                "--work-dir", l3_prod_work,
+                *manifest_l3_flags,
                 *stock_flags,
             ],
             env=det_env(td / "env_l3_prod"),
         )
         if "CSDSP_L3_E2E_ALL_PASS" not in l3_prod:
             raise RuntimeError(f"L3 static prod failed:\n{l3_prod}")
+        if (
+            not sentinel_file.is_file()
+            or sentinel_file.read_bytes() != b"csdsp-workdir-sentinel-must-survive\n"
+            or (sentinel_file.stat().st_dev, sentinel_file.stat().st_ino) != sentinel_stat_before
+            or not sentinel_nested.is_file()
+            or sentinel_nested.read_bytes() != b"csdsp-nested-sentinel-must-survive\n"
+            or list(l3_prod_work.glob("csdsp_l3_*"))
+        ):
+            raise RuntimeError("L3 static prod violated --work-dir sentinel preservation or leaked temp subdir")
 
         dyn_dir = td / "l3_dyn_lib"
         dyn_dir.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(out_dir / "libxring_csdsp-linux-x86_64.so", dyn_dir / "libxring_csdsp.so.1")
+        shutil.copy2(staging_dir / "libxring_csdsp-linux-x86_64.so", dyn_dir / "libxring_csdsp.so.1")
         dyn_cli = dyn_dir / "xring-csdsp-ctl-dyn"
         run_cmd(
             [
@@ -888,27 +961,39 @@ def main() -> int:
             ],
             env=det_env(td / "env_l3_dyn_bld"),
         )
+        l3_dyn_work = td / "l3_dyn_run"
+        l3_dyn_work.mkdir(parents=True, exist_ok=True)
+        dyn_sentinel = l3_dyn_work / "KEEP_OPT_O.txt"
+        dyn_sentinel.write_bytes(b"csdsp-opt-o-sentinel\n")
         l3_dyn = run_cmd(
             [
-                sys.executable, mod_dir / "tests/test_csdsp_l3_e2e.py",
+                sys.executable, "-O", "-B", mod_dir / "tests/test_csdsp_l3_e2e.py",
                 "--bin", dyn_cli,
                 "--presets-dir", mod_dir / "presets",
                 "--ld-library-path", str(dyn_dir),
-                "--work-dir", td / "l3_dyn_run",
+                "--work-dir", l3_dyn_work,
+                *manifest_l3_flags,
                 *stock_flags,
             ],
             env=det_env(td / "env_l3_dyn_run"),
         )
         if "CSDSP_L3_E2E_ALL_PASS" not in l3_dyn:
-            raise RuntimeError(f"L3 dynamic .so failed:\n{l3_dyn}")
+            raise RuntimeError(f"L3 dynamic .so (-O) failed:\n{l3_dyn}")
+        if (
+            not dyn_sentinel.is_file()
+            or dyn_sentinel.read_bytes() != b"csdsp-opt-o-sentinel\n"
+            or list(l3_dyn_work.glob("csdsp_l3_*"))
+        ):
+            raise RuntimeError("L3 dynamic .so (-O) violated --work-dir sentinel preservation")
 
         asan_cli = td / "l1_asan_ubsan_lsan/xring-csdsp-ctl_asan_ubsan_lsan"
         l3_asan = run_cmd(
             [
-                sys.executable, mod_dir / "tests/test_csdsp_l3_e2e.py",
+                sys.executable, "-B", mod_dir / "tests/test_csdsp_l3_e2e.py",
                 "--bin", asan_cli,
                 "--presets-dir", mod_dir / "presets",
                 "--work-dir", td / "l3_asan",
+                *manifest_l3_flags,
                 *stock_flags,
             ],
             env=det_env(td / "env_l3_asan", {
@@ -928,7 +1013,7 @@ def main() -> int:
             + l3_asan.strip()
             + "\n"
         )
-        (out_dir / "L3-e2e-golden-replay.log").write_text(l3_log, encoding="utf-8")
+        (staging_dir / "L3-e2e-golden-replay.log").write_text(l3_log, encoding="utf-8")
 
         stock_m = re.search(r"stock_ro_headers=(\d+)", l3_prod)
         stock_count = int(stock_m.group(1)) if stock_m else 0
@@ -937,6 +1022,9 @@ def main() -> int:
             "passed": True,
             "station": "F-1",
             "license": "Apache-2.0 OR MIT",
+            "atomic_staged_publish": True,
+            "strict_current_round_manifest": True,
+            "prod_manifest_sha256": prod_manifest_sha256,
             "vbst_hard_cap_pct": 64,
             "vbst_hard_cap_mv": 7040,
             "l1_meta": l1_meta,
@@ -953,12 +1041,25 @@ def main() -> int:
             "l3_asan_passed": True,
             "l3_stock_ro_headers_inspected": stock_count,
         }
-        (out_dir / "build-gate-report.json").write_text(
+        (staging_dir / "build-gate-report.json").write_text(
             json.dumps(summary, indent=2) + "\n", encoding="utf-8"
         )
+        verify_dir_manifest_exact(
+            staging_dir,
+            prod_files,
+            allowed_unhashed={
+                *staging_unhashed_pre_l3,
+                "L3-e2e-golden-replay.log",
+                "build-gate-report.json",
+            },
+            label="csdsp_pre_publish_closure",
+        )
+        atomic_publish_dir(staging_dir, out_dir)
+        staging_dir = None
         print(json.dumps(summary, indent=2))
         return 0
     finally:
+        cleanup_staging_dir(staging_dir)
         if td.exists():
             shutil.rmtree(td)
 

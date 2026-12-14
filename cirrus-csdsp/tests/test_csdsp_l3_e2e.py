@@ -17,10 +17,22 @@ import shutil
 import struct
 import subprocess
 import sys
+import tempfile
 import zlib
 from pathlib import Path
 
 sys.dont_write_bytecode = True
+
+REPO_SCRIPTS_DIR = Path(__file__).resolve().parent.parent.parent / "scripts"
+if str(REPO_SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(REPO_SCRIPTS_DIR))
+
+from publish_staging import verify_stage_artifact_manifest  # noqa: E402
+
+
+def check(cond: bool, msg: str) -> None:
+    if not cond:
+        raise AssertionError(msg)
 
 
 def sha256_bytes(data: bytes) -> str:
@@ -62,7 +74,7 @@ def expect_rc(proc: subprocess.CompletedProcess[str], rc: int, label: str) -> No
 
 def resign_open_meta_crc(buf: bytearray) -> None:
     idx = buf.find(b"crc32=0x")
-    assert idx >= 0, "crc32=0x marker not found"
+    check(idx >= 0, "crc32=0x marker not found")
     buf[idx + 8:idx + 16] = b"00000000"
     crc = zlib.crc32(buf) & 0xFFFFFFFF
     buf[idx + 8:idx + 16] = f"{crc:08x}".encode("ascii")
@@ -74,6 +86,12 @@ def main() -> int:
     ap.add_argument("--presets-dir", required=True, help="Path to cirrus-csdsp/presets directory.")
     ap.add_argument("--work-dir", required=True, help="NVMe scratch directory.")
     ap.add_argument("--ld-library-path", help="Optional LD_LIBRARY_PATH for dynamic .so testing.")
+    ap.add_argument("--artifacts-dir", help="Optional current-round staging dir for strict manifest check.")
+    ap.add_argument("--prod-manifest", help="Optional current-round PRODUCTION-MANIFEST.json path.")
+    ap.add_argument(
+        "--expected-prod-manifest-sha256",
+        help="Optional expected SHA-256 digest of current-round PRODUCTION-MANIFEST.json.",
+    )
     ap.add_argument(
         "--stock-dir",
         action="append",
@@ -84,13 +102,14 @@ def main() -> int:
 
     bin_path = Path(args.bin).resolve()
     presets = Path(args.presets_dir).resolve()
-    work = Path(args.work_dir).resolve()
-    wstr = str(work)
+    work_parent = Path(args.work_dir).resolve()
+    wstr = str(work_parent)
     if wstr == "/tmp" or wstr.startswith("/tmp/") or wstr == "/dev/shm" or wstr.startswith("/dev/shm/"):
         raise SystemExit("Refusing RAM-backed /tmp or /dev/shm; pass an NVMe --work-dir.")
-    if work.exists():
-        shutil.rmtree(work)
-    work.mkdir(parents=True, exist_ok=True)
+    if work_parent.exists() and not work_parent.is_dir():
+        raise SystemExit(f"--work-dir exists and is not a directory: {work_parent}")
+    work_parent.mkdir(parents=True, exist_ok=True)
+    work = Path(tempfile.mkdtemp(prefix="csdsp_l3_", dir=str(work_parent)))
     ldp = args.ld_library_path
 
     passed = 0
@@ -99,15 +118,15 @@ def main() -> int:
         # 1. --version, --help, limits --json
         p = run_cli(bin_path, ["--version"], ld_lib_path=ldp)
         expect_rc(p, 0, "version")
-        assert "xring-csdsp-ctl 1.0.0" in p.stdout
+        check("xring-csdsp-ctl 1.0.0" in p.stdout, f"unexpected --version output: {p.stdout!r}")
         p = run_cli(bin_path, ["--help"], ld_lib_path=ldp)
         expect_rc(p, 0, "help")
         p = run_cli(bin_path, ["limits", "--json"], ld_lib_path=ldp)
         expect_rc(p, 0, "limits_json")
         lim = json.loads(p.stdout)
-        assert lim["vbst_max_pct"] == 64 and lim["vbst_max_mv"] == 7040
-        assert lim["cs35l43"]["vbst_max_reg"] == "0x2d"
-        assert lim["cs40l26"]["vbst_max_reg"] == "0x5a"
+        check(lim["vbst_max_pct"] == 64 and lim["vbst_max_mv"] == 7040, f"bad global VBST limits: {lim}")
+        check(lim["cs35l43"]["vbst_max_reg"] == "0x2d", f"bad cs35l43 vbst_max_reg: {lim}")
+        check(lim["cs40l26"]["vbst_max_reg"] == "0x5a", f"bad cs40l26 vbst_max_reg: {lim}")
         passed += 3
 
         # 2. Preset generation + R1 == R2 + validate + inspect JSON
@@ -117,17 +136,17 @@ def main() -> int:
                                "--out", str(flat1), "--json"], ld_lib_path=ldp)
         expect_rc(p, 0, "gen_flat_r1")
         j_flat = json.loads(p.stdout)
-        assert j_flat["container"] == "WMDR" and j_flat["target"] == "cs35l43"
-        assert j_flat["open_vbst_pct"] == 52 and j_flat["checksum_valid"] is True
+        check(j_flat["container"] == "WMDR" and j_flat["target"] == "cs35l43", f"bad flat json: {j_flat}")
+        check(j_flat["open_vbst_pct"] == 52 and j_flat["checksum_valid"] is True, f"bad flat vbst/crc: {j_flat}")
         p = run_cli(bin_path, ["gen-cs35l43", "--config", str(presets / "cs35l43_safe_flat.conf"),
                                "--out", str(flat2)], ld_lib_path=ldp)
         expect_rc(p, 0, "gen_flat_r2")
-        assert flat1.read_bytes() == flat2.read_bytes(), "CS35L43 flat R1 != R2"
+        check(flat1.read_bytes() == flat2.read_bytes(), "CS35L43 flat R1 != R2")
 
         p = run_cli(bin_path, ["validate", "--in", str(flat1), "--target", "cs35l43",
                                "--require-open-meta", "--json"], ld_lib_path=ldp)
         expect_rc(p, 0, "val_flat")
-        assert json.loads(p.stdout)["valid"] is True
+        check(json.loads(p.stdout)["valid"] is True, "val_flat not valid")
 
         # Wrong target rejected with rc=2
         p = run_cli(bin_path, ["validate", "--in", str(flat1), "--target", "cs40l26"], ld_lib_path=ldp)
@@ -137,7 +156,7 @@ def main() -> int:
         p = run_cli(bin_path, ["gen-cs35l43", "--config", str(presets / "cs35l43_safe_voice.conf"),
                                "--out", str(voice1), "--json"], ld_lib_path=ldp)
         expect_rc(p, 0, "gen_voice")
-        assert json.loads(p.stdout)["open_item_count"] == 4
+        check(json.loads(p.stdout)["open_item_count"] == 4, "voice open_item_count != 4")
 
         vib1 = work / "vib_r1.bin"
         vib2 = work / "vib_r2.bin"
@@ -145,15 +164,18 @@ def main() -> int:
                                "--out", str(vib1), "--json"], ld_lib_path=ldp)
         expect_rc(p, 0, "gen_vib_r1")
         jv = json.loads(p.stdout)
-        assert jv["target"] == "cs40l26" and jv["open_vbst_pct"] == 58 and jv["open_item_count"] == 4
+        check(
+            jv["target"] == "cs40l26" and jv["open_vbst_pct"] == 58 and jv["open_item_count"] == 4,
+            f"bad cs40l26 summary: {jv}",
+        )
         p = run_cli(bin_path, ["gen-cs40l26", "--config", str(presets / "cs40l26a_safe_ui_clicks.conf"),
                                "--out", str(vib2)], ld_lib_path=ldp)
         expect_rc(p, 0, "gen_vib_r2")
-        assert vib1.read_bytes() == vib2.read_bytes(), "CS40L26A R1 != R2"
+        check(vib1.read_bytes() == vib2.read_bytes(), "CS40L26A R1 != R2")
 
         p = run_cli(bin_path, ["inspect", "--in", str(vib1), "--strict-align", "--json"], ld_lib_path=ldp)
         expect_rc(p, 0, "inspect_vib")
-        assert json.loads(p.stdout)["has_open_wavetable"] is True
+        check(json.loads(p.stdout)["has_open_wavetable"] is True, "inspect_vib missing open wavetable")
         passed += 8
 
         # 3. JSON config parity with KV config
@@ -181,7 +203,7 @@ def main() -> int:
         flat_js = work / "flat_js.bin"
         p = run_cli(bin_path, ["gen-cs35l43", "--config", str(js_cfg), "--out", str(flat_js)], ld_lib_path=ldp)
         expect_rc(p, 0, "gen_flat_json")
-        assert flat_js.read_bytes() == flat1.read_bytes(), "JSON vs KV WMDR mismatch"
+        check(flat_js.read_bytes() == flat1.read_bytes(), "JSON vs KV WMDR mismatch")
         passed += 1
 
         # 4. WMFW v1 / v2 / v3 deterministic generation + inspect + validate
@@ -195,10 +217,13 @@ def main() -> int:
             p = run_cli(bin_path, cmd, ld_lib_path=ldp)
             expect_rc(p, 0, f"gen_wmfw_{core}")
             jw = json.loads(p.stdout)
-            assert jw["container"] == "WMFW" and jw["format_ver"] == int(ver) and jw["checksum_valid"]
+            check(
+                jw["container"] == "WMFW" and jw["format_ver"] == int(ver) and jw["checksum_valid"],
+                f"bad wmfw summary for {core}: {jw}",
+            )
             cmd[-2] = str(w2)
             expect_rc(run_cli(bin_path, cmd, ld_lib_path=ldp), 0, f"gen_wmfw_{core}_r2")
-            assert w1.read_bytes() == w2.read_bytes()
+            check(w1.read_bytes() == w2.read_bytes(), f"WMFW R1 != R2 for {core}")
             expect_rc(run_cli(bin_path, ["validate", "--in", str(w1)], ld_lib_path=ldp), 0, f"val_wmfw_{core}")
             passed += 1
 
@@ -247,7 +272,7 @@ def main() -> int:
                       0, f"{chip}_vbst64")
             p65 = run_cli(bin_path, [subcmd, "--config", str(c65), "--out", str(o65)], ld_lib_path=ldp)
             expect_rc(p65, 2, f"{chip}_vbst65")
-            assert "64%" in p65.stderr and not o65.exists()
+            check("64%" in p65.stderr and not o65.exists(), f"{chip}_vbst65 missing 64% diag or created output")
             passed += 2
 
         # Re-signed CS35L43 VBST=65% (0x2E) binary rejected by validate even with valid CRC-32!
@@ -267,6 +292,116 @@ def main() -> int:
         expect_rc(run_cli(bin_path, ["validate", "--in", str(ap_path)], ld_lib_path=ldp), 2, "resigned_vbst65")
         passed += 1
 
+        # 6b. ALL-P0-08 cascaded EQ inter-pole peak counterexample (fs=48k, 970Hz & 1000Hz Q=24 LPF,
+        # band gain 0 dB, master -51 dB -> +0.49255 dB at ~982.75 Hz) rejected on BOTH gen & validate!
+        ce_tpl = (
+            "profile_name = cascade_ce\n"
+            "sample_rate_hz = 48000\n"
+            "vbst_pct = 50\n"
+            "master_gain_mdb = {mg}\n"
+            "calr_mohm = 7000\n"
+            "[band]\ntype = lowpass\nfreq_hz = 970.0\nq = 24.0\ngain_db = 0.0\n"
+            "[band]\ntype = lowpass\nfreq_hz = 1000.0\nq = 24.0\ngain_db = 0.0\n"
+        )
+        ce_bad_cfg = work / "ce_cascade_51.conf"
+        ce_bad_out = work / "ce_cascade_51.bin"
+        ce_bad_cfg.write_text(ce_tpl.format(mg=-51000), encoding="utf-8")
+        expect_rc(
+            run_cli(bin_path, ["gen-cs35l43", "--config", str(ce_bad_cfg), "--out", str(ce_bad_out)],
+                    ld_lib_path=ldp),
+            2, "cascade_970_1000_q24_gen_reject",
+        )
+        if ce_bad_out.exists():
+            raise AssertionError("Rejected cascaded EQ config unexpectedly created output file")
+
+        ce_ok_cfg = work / "ce_cascade_52.conf"
+        ce_ok_out = work / "ce_cascade_52.bin"
+        ce_ok_cfg.write_text(ce_tpl.format(mg=-52000), encoding="utf-8")
+        expect_rc(
+            run_cli(bin_path, ["gen-cs35l43", "--config", str(ce_ok_cfg), "--out", str(ce_ok_out)],
+                    ld_lib_path=ldp),
+            0, "cascade_970_1000_q24_52db_ok",
+        )
+        ce_atk = bytearray(ce_ok_out.read_bytes())
+        cxi = ce_atk.find(b"X35T")
+        if cxi < 0:
+            raise AssertionError("X35T marker missing in cascade WMDR")
+        struct.pack_into("<i", ce_atk, cxi + 16, -51000)
+        cplen = 64 + 2 * 40
+        cpcrc = zlib.crc32(bytes(ce_atk[cxi:cxi + 60]) + bytes(ce_atk[cxi + 64:cxi + cplen])) & 0xFFFFFFFF
+        struct.pack_into("<I", ce_atk, cxi + 60, cpcrc)
+        resign_open_meta_crc(ce_atk)
+        ce_atk_p = work / "resigned_cascade_51.bin"
+        ce_atk_p.write_bytes(ce_atk)
+        expect_rc(
+            run_cli(bin_path, ["validate", "--in", str(ce_atk_p), "--require-open-meta"], ld_lib_path=ldp),
+            2, "cascade_970_1000_q24_readback_reject",
+        )
+        passed += 3
+
+        # 6c. Strict <= 0.0 dB millidecibel boundary (fs=48k, 970Hz & 1000Hz Q=24 LPF, 0 dB bands):
+        #     -51.489 dB (+0.003545 dB peak) and -51.492 dB (+0.000545 dB peak) MUST reject on BOTH
+        #     gen and WMDR readback, -51.493 dB (-0.000455 dB peak) MUST pass on BOTH gen and WMDR
+        #     readback, and exact 0.0 dB flat preset MUST pass cleanly.
+        for mg_val, mg_lbl in ((-51489, "51489"), (-51492, "51492")):
+            mdb_rej_cfg = work / f"ce_cascade_{mg_lbl}.conf"
+            mdb_rej_out = work / f"ce_cascade_{mg_lbl}.bin"
+            mdb_rej_cfg.write_text(ce_tpl.format(mg=mg_val), encoding="utf-8")
+            expect_rc(
+                run_cli(bin_path, ["gen-cs35l43", "--config", str(mdb_rej_cfg), "--out", str(mdb_rej_out)],
+                        ld_lib_path=ldp),
+                2, f"cascade_mdb_{mg_lbl}_gen_reject",
+            )
+            check(not mdb_rej_out.exists(), f"Rejected -{mg_lbl} mdb cascade config created output file")
+
+        mdb_ok_cfg = work / "ce_cascade_51493.conf"
+        mdb_ok_out = work / "ce_cascade_51493.bin"
+        mdb_ok_cfg.write_text(ce_tpl.format(mg=-51493), encoding="utf-8")
+        expect_rc(
+            run_cli(bin_path, ["gen-cs35l43", "--config", str(mdb_ok_cfg), "--out", str(mdb_ok_out)],
+                    ld_lib_path=ldp),
+            0, "cascade_mdb_51493_gen_pass",
+        )
+        expect_rc(
+            run_cli(bin_path, ["validate", "--in", str(mdb_ok_out), "--require-open-meta"], ld_lib_path=ldp),
+            0, "cascade_mdb_51493_readback_pass",
+        )
+
+        for mg_val, mg_lbl in ((-51489, "51489"), (-51492, "51492")):
+            mdb_atk = bytearray(mdb_ok_out.read_bytes())
+            mxi = mdb_atk.find(b"X35T")
+            check(mxi >= 0, "X35T marker missing in -51.493 dB cascade WMDR")
+            struct.pack_into("<i", mdb_atk, mxi + 16, mg_val)
+            mplen = 64 + 2 * 40
+            mpcrc = zlib.crc32(bytes(mdb_atk[mxi:mxi + 60]) + bytes(mdb_atk[mxi + 64:mxi + mplen])) & 0xFFFFFFFF
+            struct.pack_into("<I", mdb_atk, mxi + 60, mpcrc)
+            resign_open_meta_crc(mdb_atk)
+            mdb_atk_p = work / f"resigned_cascade_{mg_lbl}.bin"
+            mdb_atk_p.write_bytes(mdb_atk)
+            expect_rc(
+                run_cli(bin_path, ["validate", "--in", str(mdb_atk_p), "--require-open-meta"], ld_lib_path=ldp),
+                2, f"cascade_mdb_{mg_lbl}_readback_reject",
+            )
+
+        flat_zero_cfg = work / "flat_zero_db.conf"
+        flat_zero_out = work / "flat_zero_db.bin"
+        flat_zero_cfg.write_text(
+            "profile_name = flat_zero_db\nsample_rate_hz = 48000\nvbst_pct = 50\n"
+            "master_gain_mdb = 0\ncalr_mohm = 7000\n"
+            "[band]\ntype = flat\ngain_db = 0.0\n",
+            encoding="utf-8",
+        )
+        expect_rc(
+            run_cli(bin_path, ["gen-cs35l43", "--config", str(flat_zero_cfg), "--out", str(flat_zero_out)],
+                    ld_lib_path=ldp),
+            0, "flat_zero_db_gen_pass",
+        )
+        expect_rc(
+            run_cli(bin_path, ["validate", "--in", str(flat_zero_out), "--require-open-meta"], ld_lib_path=ldp),
+            0, "flat_zero_db_readback_pass",
+        )
+        passed += 8
+
         # 7. More negative config guardrails (+0.1 dB gain, calr=0, f0=400, dur=300)
         bad_cfgs = [
             ("gen-cs35l43", "pos_master", "master_gain_mdb = 100\n"),
@@ -282,7 +417,7 @@ def main() -> int:
             op = work / f"bad_{tag}.bin"
             cp.write_text(text, encoding="utf-8")
             expect_rc(run_cli(bin_path, [sc, "--config", str(cp), "--out", str(op)], ld_lib_path=ldp), 2, tag)
-            assert not op.exists()
+            check(not op.exists(), f"{tag} unexpectedly created output file")
             passed += 1
 
         # 8. Invalid CLI usage & malformed binary negative checks
@@ -451,7 +586,7 @@ def main() -> int:
         os.symlink(flat1, leaf_sym)
         p_ls = run_cli(bin_path, ["validate", "--in", str(leaf_sym)], ld_lib_path=ldp)
         expect_rc(p_ls, 1, "leaf_symlink_read")
-        assert "symlink" in p_ls.stderr.lower()
+        check("symlink" in p_ls.stderr.lower(), f"missing symlink diag: {p_ls.stderr!r}")
 
         parent_sym = work / "sec_sym"
         os.symlink(sec_real, parent_sym)
@@ -460,11 +595,213 @@ def main() -> int:
         p_pw = run_cli(bin_path, ["gen-cs35l43", "--config", str(presets / "cs35l43_safe_flat.conf"),
                                   "--out", str(parent_sym / "victim.bin")], ld_lib_path=ldp)
         expect_rc(p_pw, 1, "parent_symlink_write")
-        assert "symlink" in p_pw.stderr.lower()
-        assert victim.read_bytes() == b"PROTECTED", "parent symlink write escaped!"
+        check("symlink" in p_pw.stderr.lower(), f"missing symlink diag: {p_pw.stderr!r}")
+        check(victim.read_bytes() == b"PROTECTED", "parent symlink write escaped!")
         p_pr = run_cli(bin_path, ["validate", "--in", str(parent_sym / "victim.bin")], ld_lib_path=ldp)
         expect_rc(p_pr, 1, "parent_symlink_read")
         passed += 5
+
+        # 9b. Output path overwrite protection (ALL-P0-23):
+        #     default refuses existing regular file, --force overwrites ordinary output,
+        #     but input files (exact/alias/hardlink) and .wmfw/WMFW/ELF bases are ALWAYS refused!
+        prot_dir = work / "out_prot"
+        prot_dir.mkdir()
+        prot_cfg = prot_dir / "cfg_copy.conf"
+        orig_cfg_bytes = (presets / "cs35l43_safe_flat.conf").read_bytes()
+        prot_cfg.write_bytes(orig_cfg_bytes)
+        prot_cfg_hl = prot_dir / "cfg_hardlink.conf"
+        os.link(prot_cfg, prot_cfg_hl)
+        prot_out = prot_dir / "ordinary.bin"
+        prot_out.write_bytes(b"EXISTING_ORDINARY_DATA")
+
+        # Existing ordinary file refused without --force, allowed with --force
+        p_ow_def = run_cli(
+            bin_path, ["gen-cs35l43", "--config", str(prot_cfg), "--out", str(prot_out)], ld_lib_path=ldp
+        )
+        expect_rc(p_ow_def, 1, "refuse_overwrite_ordinary_without_force")
+        check(prot_out.read_bytes() == b"EXISTING_ORDINARY_DATA", "ordinary file altered without --force")
+
+        p_ow_frc = run_cli(
+            bin_path, ["gen-cs35l43", "--config", str(prot_cfg), "--out", str(prot_out), "--force"], ld_lib_path=ldp
+        )
+        expect_rc(p_ow_frc, 0, "allow_overwrite_ordinary_with_force")
+        check(prot_out.read_bytes() == flat1.read_bytes(), "--force output bytes mismatch")
+
+        # Duplicate --force -> rc=2
+        expect_rc(
+            run_cli(
+                bin_path,
+                ["gen-cs35l43", "--config", str(prot_cfg), "--out", str(prot_out), "--force", "--force"],
+                ld_lib_path=ldp,
+            ),
+            2, "dup_force_rc2",
+        )
+
+        # Output colliding with --config (exact, ./ alias, hardlink) refused even with --force
+        for lbl, bad_out in (
+            ("out_eq_cfg_exact", str(prot_cfg)),
+            ("out_eq_cfg_alias", f"{prot_dir}/./cfg_copy.conf"),
+            ("out_eq_cfg_hardlink", str(prot_cfg_hl)),
+        ):
+            expect_rc(
+                run_cli(
+                    bin_path, ["gen-cs35l43", "--config", str(prot_cfg), "--out", bad_out, "--force"], ld_lib_path=ldp
+                ),
+                1, lbl,
+            )
+            check(prot_cfg.read_bytes() == orig_cfg_bytes, f"input config altered by {lbl}")
+
+        # .wmfw base file (existing or new for gen-cs35l43, existing for gen-wmfw) refused even with --force
+        stock_wmfw = prot_dir / "cs35l43-dsp1-spk-prot.wmfw"
+        stock_wmfw.write_bytes(b"WMFW" + b"\x00" * 28)
+        renamed_wmfw = prot_dir / "renamed_stock.bin"
+        renamed_wmfw.write_bytes(b"WMFW" + b"\x00" * 28)
+        for lbl, argv_bad in (
+            ("gen35_to_existing_wmfw", ["gen-cs35l43", "--config", str(prot_cfg), "--out", str(stock_wmfw), "--force"]),
+            ("gen35_to_new_wmfw", ["gen-cs35l43", "--config", str(prot_cfg), "--out", str(prot_dir / "new.wmfw"), "--force"]),
+            ("gen35_to_renamed_wmfw", ["gen-cs35l43", "--config", str(prot_cfg), "--out", str(renamed_wmfw), "--force"]),
+            (
+                "gen_wmfw_overwrite_existing_default",
+                ["gen-wmfw", "--core", "halo", "--ver", "3", "--name", "x", "--out", str(stock_wmfw)],
+            ),
+            (
+                "gen_wmfw_overwrite_existing_force",
+                ["gen-wmfw", "--core", "halo", "--ver", "3", "--name", "x", "--out", str(stock_wmfw), "--force"],
+            ),
+        ):
+            expect_rc(run_cli(bin_path, argv_bad, ld_lib_path=ldp), 1, lbl)
+        check(stock_wmfw.read_bytes() == b"WMFW" + b"\x00" * 28, "existing .wmfw base was overwritten!")
+        check(renamed_wmfw.read_bytes() == b"WMFW" + b"\x00" * 28, "renamed WMFW magic file was overwritten!")
+        check(not (prot_dir / "new.wmfw").exists(), "gen-cs35l43 unexpectedly created .wmfw")
+
+        # gen-wmfw still creates an independent brand-new .wmfw cleanly
+        fresh_wmfw = prot_dir / "brand_new_scaffold.wmfw"
+        expect_rc(
+            run_cli(
+                bin_path,
+                ["gen-wmfw", "--core", "halo", "--ver", "3", "--name", "fresh_ok", "--out", str(fresh_wmfw)],
+                ld_lib_path=ldp,
+            ),
+            0, "gen_wmfw_brand_new_allowed",
+        )
+        check(fresh_wmfw.is_file() and fresh_wmfw.read_bytes()[:4] == b"WMFW", "fresh .wmfw invalid")
+        passed += 12
+
+        # 9c. P1-07 empty config / empty [wave] rejection + existing output preservation + explicit --default-safe
+        p107_dir = work / "p107_empty_cfg"
+        p107_dir.mkdir()
+        keep_35 = p107_dir / "keep_35.bin"
+        keep_40 = p107_dir / "keep_40.bin"
+        keep_35.write_bytes(b"KEEP_EXISTING_CS35")
+        keep_40.write_bytes(b"KEEP_EXISTING_CS40")
+        keep_35_ino = os.stat(keep_35).st_ino
+        keep_40_ino = os.stat(keep_40).st_ino
+
+        for tag, subcmd, body, keep_p, keep_bytes, keep_ino in (
+            ("cs35_empty_json", "gen-cs35l43", "{}", keep_35, b"KEEP_EXISTING_CS35", keep_35_ino),
+            ("cs35_comments_only", "gen-cs35l43", "# only comments\n  \n", keep_35, b"KEEP_EXISTING_CS35", keep_35_ino),
+            ("cs35_empty_band", "gen-cs35l43", "profile_name = x\n[band]\n", keep_35, b"KEEP_EXISTING_CS35", keep_35_ino),
+            ("cs35_empty_bands_json", "gen-cs35l43", '{"bands": []}', keep_35, b"KEEP_EXISTING_CS35", keep_35_ino),
+            ("cs40_empty_json", "gen-cs40l26", "{}", keep_40, b"KEEP_EXISTING_CS40", keep_40_ino),
+            ("cs40_empty_wave", "gen-cs40l26", "[wave]\n", keep_40, b"KEEP_EXISTING_CS40", keep_40_ino),
+            ("cs40_empty_wave_json", "gen-cs40l26", '{"waves": [{}]}', keep_40, b"KEEP_EXISTING_CS40", keep_40_ino),
+            ("cs40_partial_wave", "gen-cs40l26", "[wave]\nid = 0\nkind = click\n", keep_40, b"KEEP_EXISTING_CS40", keep_40_ino),
+        ):
+            cfg_p = p107_dir / f"{tag}.conf"
+            new_p = p107_dir / f"{tag}_new.bin"
+            cfg_p.write_text(body, encoding="utf-8")
+            expect_rc(run_cli(bin_path, [subcmd, "--config", str(cfg_p), "--out", str(new_p)],
+                              ld_lib_path=ldp), 2, f"p107_new_{tag}")
+            check(not new_p.exists(), f"P1-07 {tag} created new output on invalid empty config")
+            expect_rc(run_cli(bin_path, [subcmd, "--config", str(cfg_p), "--out", str(keep_p), "--force"],
+                              ld_lib_path=ldp), 2, f"p107_keep_{tag}")
+            check(keep_p.read_bytes() == keep_bytes and os.stat(keep_p).st_ino == keep_ino,
+                  f"P1-07 {tag} altered or replaced existing output file")
+            passed += 2
+
+        # Explicit --default-safe works for gen-cs35l43 and conflicts with --config
+        def_out = p107_dir / "default_safe_35.bin"
+        p_def = run_cli(bin_path, ["gen-cs35l43", "--default-safe", "--out", str(def_out), "--json"],
+                        ld_lib_path=ldp)
+        expect_rc(p_def, 0, "p107_explicit_default_safe")
+        check(json.loads(p_def.stdout)["name"] == "cs35l43_safe_default" and def_out.is_file(),
+              "explicit --default-safe output invalid")
+        expect_rc(
+            run_cli(bin_path, ["gen-cs35l43", "--default-safe", "--config",
+                               str(presets / "cs35l43_safe_flat.conf"),
+                               "--out", str(p107_dir / "conflict.bin")], ld_lib_path=ldp),
+            2, "p107_default_safe_config_conflict",
+        )
+        passed += 2
+
+        # 9d. P1-08 outer WMDR alg_ver / sr tamper against X35T & X40W rejected even with re-signed CRC-32
+        def find_wmdr_block_hdr(buf: bytes, want_type: int) -> int:
+            pos = 16
+            while pos + 20 <= len(buf):
+                _, bt, _, _, _, bl = struct.unpack_from("<HHIIII", buf, pos)
+                if bt == want_type:
+                    return pos
+                pos += 20 + ((bl + 3) & ~3)
+            return -1
+
+        x35_xm_off = find_wmdr_block_hdr(flat1.read_bytes(), 5)
+        x40_xm_off = find_wmdr_block_hdr(vib1.read_bytes(), 5)
+        check(x35_xm_off >= 16 and x40_xm_off >= 16, "failed to locate XM block headers for P1-08")
+        for lbl, src_bytes, blk_off, field_off, bad_val in (
+            ("p108_x35t_bad_ver", flat1.read_bytes(), x35_xm_off, 8, 0x07160300),
+            ("p108_x35t_bad_ver_lo", flat1.read_bytes(), x35_xm_off, 8, 0x07160201),
+            ("p108_x35t_bad_sr", flat1.read_bytes(), x35_xm_off, 12, 96000),
+            ("p108_x40w_bad_ver", vib1.read_bytes(), x40_xm_off, 8, 0x07024F00),
+            ("p108_x40w_bad_sr", vib1.read_bytes(), x40_xm_off, 12, 16000),
+        ):
+            mut = bytearray(src_bytes)
+            struct.pack_into("<I", mut, blk_off + field_off, bad_val)
+            resign_open_meta_crc(mut)
+            mp = p107_dir / f"{lbl}.bin"
+            mp.write_bytes(mut)
+            expect_rc(run_cli(bin_path, ["validate", "--in", str(mp), "--require-open-meta"],
+                              ld_lib_path=ldp), 2, f"validate_{lbl}")
+            expect_rc(run_cli(bin_path, ["inspect", "--in", str(mp)],
+                              ld_lib_path=ldp), 2, f"inspect_{lbl}")
+            passed += 2
+
+        # 9b. P1-10C: Current-round production manifest strict consumption check (if passed by pipeline)
+        if args.prod_manifest or args.artifacts_dir:
+            check(
+                bool(args.prod_manifest) and bool(args.artifacts_dir),
+                "--prod-manifest and --artifacts-dir must be provided together",
+            )
+            adir = Path(args.artifacts_dir).resolve()
+            prod_m = verify_stage_artifact_manifest(
+                Path(args.prod_manifest),
+                adir,
+                expected_manifest_sha256=args.expected_prod_manifest_sha256,
+                allowed_unhashed={
+                    "PRODUCTION-MANIFEST.json",
+                    "SHA256SUMS",
+                    "L1-host-6mode-pattern-init.log",
+                    "L2-build-elf-hygiene.log",
+                    "L3-e2e-golden-replay.log",
+                    "build-gate-report.json",
+                },
+                label="csdsp_l3_prod_manifest",
+            )
+            check(
+                prod_m.get("station") == "F-1",
+                f"unexpected station in CSDSP PRODUCTION-MANIFEST.json: {prod_m.get('station')!r}",
+            )
+            for ex_name in prod_m.get("production_example_artifacts", []):
+                check(ex_name in prod_m["files"], f"example firmware missing from manifest files: {ex_name}")
+                p_val = run_cli(
+                    bin_path,
+                    ["validate", "--in", str(adir / ex_name), "--require-open-meta", "--json"],
+                    ld_lib_path=ldp,
+                )
+                expect_rc(p_val, 0, f"current_round_validate:{ex_name}")
+                vj = json.loads(p_val.stdout)
+                check(vj.get("checksum_valid") is True, f"current-round example invalid checksum: {ex_name}")
+                passed += 1
+            passed += 1
 
         # 10. Optional pure read-only header compatibility inspect on local stock Cirrus files
         stock_checked = 0

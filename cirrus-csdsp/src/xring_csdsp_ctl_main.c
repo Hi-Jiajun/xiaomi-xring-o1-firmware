@@ -31,15 +31,16 @@ static void print_usage(FILE *fp)
             "Usage:\n"
             "  xring-csdsp-ctl --version | --help\n"
             "  xring-csdsp-ctl limits [--json]\n"
-            "  xring-csdsp-ctl gen-cs35l43 --config <cfg.conf|cfg.json> --out <out.bin>\n"
-            "                              [--emit-vbst-reg | --no-vbst-reg] [--json]\n"
+            "  xring-csdsp-ctl gen-cs35l43 (--config <cfg.conf|cfg.json> | --default-safe)\n"
+            "                              --out <out.bin> [--emit-vbst-reg | --no-vbst-reg]\n"
+            "                              [--force] [--json]\n"
             "  xring-csdsp-ctl gen-cs40l26 --config <cfg.conf|cfg.json> --out <out.bin>\n"
-            "                              [--emit-vbst-reg | --no-vbst-reg] [--json]\n"
+            "                              [--emit-vbst-reg | --no-vbst-reg] [--force] [--json]\n"
             "  xring-csdsp-ctl gen-wmfw --core <adsp1|adsp2|halo> --ver <1|2|3>\n"
             "                           --name <ascii> [--info <ascii>]\n"
             "                           [--alg-id <hex>] [--alg-name <ascii>]\n"
             "                           [--timestamp <u64>] [--no-crc]\n"
-            "                           --out <out.wmfw> [--json]\n"
+            "                           --out <out.wmfw> [--force] [--json]\n"
             "  xring-csdsp-ctl validate --in <file.wmfw|file.bin>\n"
             "                           [--target <auto|cs35l43|cs40l26>]\n"
             "                           [--allow-unaligned-text] [--require-open-meta]\n"
@@ -109,6 +110,7 @@ static int err_to_exit_code(int rc)
     case ENOENT:
     case EACCES:
     case EPERM:
+    case EEXIST:
     case ELOOP:
     case EISDIR:
     case EIO:
@@ -247,12 +249,16 @@ static int cmd_gen_cs35l43(int argc, char **argv)
 {
     const char *cfg_path = NULL;
     const char *out_path = NULL;
+    bool use_default_safe = false;
     int emit_reg_override = -1;
+    bool force_overwrite = false;
     bool as_json = false;
     uint8_t *cfg_raw = NULL, *wmdr = NULL;
     size_t cfg_len = 0u, wmdr_len = 0u;
     xring_cs35l43_cfg_t cfg;
     xring_csdsp_summary_t sum;
+    xring_csdsp_write_opts_t wopts;
+    const char *prot_inputs[1];
     char err[256] = {0};
     int i, rc;
 
@@ -260,6 +266,9 @@ static int cmd_gen_cs35l43(int argc, char **argv)
         if (strcmp(argv[i], "--config") == 0 && i + 1 < argc) {
             if (cfg_path) { fprintf(stderr, "error: duplicate --config\n"); return 2; }
             cfg_path = argv[++i];
+        } else if (strcmp(argv[i], "--default-safe") == 0) {
+            if (use_default_safe) { fprintf(stderr, "error: duplicate --default-safe\n"); return 2; }
+            use_default_safe = true;
         } else if (strcmp(argv[i], "--out") == 0 && i + 1 < argc) {
             if (out_path) { fprintf(stderr, "error: duplicate --out\n"); return 2; }
             out_path = argv[++i];
@@ -275,6 +284,9 @@ static int cmd_gen_cs35l43(int argc, char **argv)
                 return 2;
             }
             emit_reg_override = 0;
+        } else if (strcmp(argv[i], "--force") == 0) {
+            if (force_overwrite) { fprintf(stderr, "error: duplicate --force\n"); return 2; }
+            force_overwrite = true;
         } else if (strcmp(argv[i], "--json") == 0) {
             as_json = true;
         } else {
@@ -282,28 +294,40 @@ static int cmd_gen_cs35l43(int argc, char **argv)
             return 2;
         }
     }
-    if (!cfg_path || cfg_path[0] == '\0' || !out_path || out_path[0] == '\0') {
-        fprintf(stderr, "error: gen-cs35l43 requires --config and --out\n");
+    if (use_default_safe && cfg_path) {
+        fprintf(stderr, "error: --default-safe and --config are mutually exclusive\n");
+        return 2;
+    }
+    if ((!cfg_path || cfg_path[0] == '\0') && !use_default_safe) {
+        fprintf(stderr, "error: gen-cs35l43 requires --config or --default-safe, and --out\n");
+        return 2;
+    }
+    if (!out_path || out_path[0] == '\0') {
+        fprintf(stderr, "error: gen-cs35l43 requires --out\n");
         return 2;
     }
 
-    rc = xring_csdsp_read_file_bounded(cfg_path, MAX_CONFIG_FILE_BYTES, &cfg_raw, &cfg_len);
-    if (rc != 0) {
-        fprintf(stderr, "error: failed to read config '%s': %s (%d)\n",
-                cfg_path, xring_csdsp_strerror(rc), rc);
-        if (rc == -EINVAL)
-            return 1;
-        if (rc == -EBADMSG)
-            return 2; /* Empty 0-byte config file is malformed */
-        return err_to_exit_code(rc);
-    }
+    if (use_default_safe) {
+        xring_csdsp_cs35l43_cfg_init_safe(&cfg);
+    } else {
+        rc = xring_csdsp_read_file_bounded(cfg_path, MAX_CONFIG_FILE_BYTES, &cfg_raw, &cfg_len);
+        if (rc != 0) {
+            fprintf(stderr, "error: failed to read config '%s': %s (%d)\n",
+                    cfg_path, xring_csdsp_strerror(rc), rc);
+            if (rc == -EINVAL)
+                return 1;
+            if (rc == -EBADMSG)
+                return 2; /* Empty 0-byte config file is malformed */
+            return err_to_exit_code(rc);
+        }
 
-    rc = xring_csdsp_cs35l43_parse_config((const char *)cfg_raw, cfg_len, &cfg, err, sizeof(err));
-    free(cfg_raw);
-    if (rc != 0) {
-        fprintf(stderr, "error: %s (%s, %d)\n",
-                err[0] ? err : "invalid CS35L43 config", xring_csdsp_strerror(rc), rc);
-        return 2;
+        rc = xring_csdsp_cs35l43_parse_config((const char *)cfg_raw, cfg_len, &cfg, err, sizeof(err));
+        free(cfg_raw);
+        if (rc != 0) {
+            fprintf(stderr, "error: %s (%s, %d)\n",
+                    err[0] ? err : "invalid CS35L43 config", xring_csdsp_strerror(rc), rc);
+            return 2;
+        }
     }
     if (emit_reg_override >= 0)
         cfg.emit_vbst_reg = (emit_reg_override != 0);
@@ -315,21 +339,31 @@ static int cmd_gen_cs35l43(int argc, char **argv)
         return (rc == -ENOMEM) ? 1 : 2;
     }
 
-    rc = xring_csdsp_write_file_atomic(out_path, wmdr, wmdr_len);
-    if (rc != 0) {
-        free(wmdr);
-        fprintf(stderr, "error: failed to write '%s': %s (%d)\n",
-                out_path, xring_csdsp_strerror(rc), rc);
-        return 1;
-    }
-
+    /* Validate and prepare summary BEFORE atomic file commit so no artifact is written on failure. */
     memset(&sum, 0, sizeof(sum));
     rc = xring_csdsp_parse_wmdr(wmdr, wmdr_len, XRING_CSDSP_TARGET_CS35L43,
-                                XRING_CSDSP_VAL_DEFAULT_VALIDATE, &sum, err, sizeof(err));
+                                XRING_CSDSP_VAL_DEFAULT_VALIDATE | XRING_CSDSP_VAL_REQUIRE_OPEN_META,
+                                &sum, err, sizeof(err));
+    if (rc != 0) {
+        free(wmdr);
+        fprintf(stderr, "error: internal pre-write summary parse failed: %s (%d)\n",
+                err[0] ? err : xring_csdsp_strerror(rc), rc);
+        return (rc == -ENOMEM) ? 1 : 2;
+    }
+
+    memset(&wopts, 0, sizeof(wopts));
+    wopts.flags = force_overwrite ? XRING_CSDSP_WRITE_FLAG_FORCE : 0u;
+    if (cfg_path) {
+        prot_inputs[0] = cfg_path;
+        wopts.protected_inputs = prot_inputs;
+        wopts.protected_input_count = 1u;
+    }
+
+    rc = xring_csdsp_write_file_safe(out_path, wmdr, wmdr_len, &wopts);
     free(wmdr);
     if (rc != 0) {
-        fprintf(stderr, "error: internal post-write summary parse failed: %s (%d)\n",
-                err[0] ? err : xring_csdsp_strerror(rc), rc);
+        fprintf(stderr, "error: failed to write '%s': %s (%d)\n",
+                out_path, xring_csdsp_strerror(rc), rc);
         return 1;
     }
 
@@ -345,11 +379,14 @@ static int cmd_gen_cs40l26(int argc, char **argv)
     const char *cfg_path = NULL;
     const char *out_path = NULL;
     int emit_reg_override = -1;
+    bool force_overwrite = false;
     bool as_json = false;
     uint8_t *cfg_raw = NULL, *wmdr = NULL;
     size_t cfg_len = 0u, wmdr_len = 0u;
     xring_cs40l26_cfg_t cfg;
     xring_csdsp_summary_t sum;
+    xring_csdsp_write_opts_t wopts;
+    const char *prot_inputs[1];
     char err[256] = {0};
     int i, rc;
 
@@ -372,6 +409,9 @@ static int cmd_gen_cs40l26(int argc, char **argv)
                 return 2;
             }
             emit_reg_override = 0;
+        } else if (strcmp(argv[i], "--force") == 0) {
+            if (force_overwrite) { fprintf(stderr, "error: duplicate --force\n"); return 2; }
+            force_overwrite = true;
         } else if (strcmp(argv[i], "--json") == 0) {
             as_json = true;
         } else {
@@ -412,21 +452,29 @@ static int cmd_gen_cs40l26(int argc, char **argv)
         return (rc == -ENOMEM) ? 1 : 2;
     }
 
-    rc = xring_csdsp_write_file_atomic(out_path, wmdr, wmdr_len);
-    if (rc != 0) {
-        free(wmdr);
-        fprintf(stderr, "error: failed to write '%s': %s (%d)\n",
-                out_path, xring_csdsp_strerror(rc), rc);
-        return 1;
-    }
-
+    /* Validate and prepare summary BEFORE atomic file commit so no artifact is written on failure. */
     memset(&sum, 0, sizeof(sum));
     rc = xring_csdsp_parse_wmdr(wmdr, wmdr_len, XRING_CSDSP_TARGET_CS40L26,
-                                XRING_CSDSP_VAL_DEFAULT_VALIDATE, &sum, err, sizeof(err));
+                                XRING_CSDSP_VAL_DEFAULT_VALIDATE | XRING_CSDSP_VAL_REQUIRE_OPEN_META,
+                                &sum, err, sizeof(err));
+    if (rc != 0) {
+        free(wmdr);
+        fprintf(stderr, "error: internal pre-write summary parse failed: %s (%d)\n",
+                err[0] ? err : xring_csdsp_strerror(rc), rc);
+        return (rc == -ENOMEM) ? 1 : 2;
+    }
+
+    prot_inputs[0] = cfg_path;
+    memset(&wopts, 0, sizeof(wopts));
+    wopts.flags = force_overwrite ? XRING_CSDSP_WRITE_FLAG_FORCE : 0u;
+    wopts.protected_inputs = prot_inputs;
+    wopts.protected_input_count = 1u;
+
+    rc = xring_csdsp_write_file_safe(out_path, wmdr, wmdr_len, &wopts);
     free(wmdr);
     if (rc != 0) {
-        fprintf(stderr, "error: internal post-write summary parse failed: %s (%d)\n",
-                err[0] ? err : xring_csdsp_strerror(rc), rc);
+        fprintf(stderr, "error: failed to write '%s': %s (%d)\n",
+                out_path, xring_csdsp_strerror(rc), rc);
         return 1;
     }
 
@@ -448,6 +496,7 @@ static int cmd_gen_wmfw(int argc, char **argv)
     bool has_alg = false, has_info = false, has_alg_name = false, has_ts = false;
     uint64_t ts = 0u;
     bool write_crc = true;
+    bool force_overwrite = false;
     bool as_json = false;
     uint8_t *alg_buf = NULL, *wmfw = NULL;
     size_t alg_len = 0u, wmfw_len = 0u;
@@ -455,6 +504,8 @@ static int cmd_gen_wmfw(int argc, char **argv)
     size_t nregs = 0u;
     xring_wmfw_build_spec_t bspec;
     xring_csdsp_summary_t sum;
+    xring_csdsp_write_opts_t wopts;
+    char err[256] = {0};
     int i, rc;
 
     for (i = 0; i < argc; ++i) {
@@ -503,6 +554,9 @@ static int cmd_gen_wmfw(int argc, char **argv)
         } else if (strcmp(argv[i], "--out") == 0 && i + 1 < argc) {
             if (out_path) { fprintf(stderr, "error: duplicate --out\n"); return 2; }
             out_path = argv[++i];
+        } else if (strcmp(argv[i], "--force") == 0) {
+            if (force_overwrite) { fprintf(stderr, "error: duplicate --force\n"); return 2; }
+            force_overwrite = true;
         } else if (strcmp(argv[i], "--json") == 0) {
             as_json = true;
         } else {
@@ -579,21 +633,26 @@ static int cmd_gen_wmfw(int argc, char **argv)
         return (rc == -ENOMEM) ? 1 : 2;
     }
 
-    rc = xring_csdsp_write_file_atomic(out_path, wmfw, wmfw_len);
-    if (rc != 0) {
-        free(wmfw);
-        fprintf(stderr, "error: failed to write '%s': %s (%d)\n",
-                out_path, xring_csdsp_strerror(rc), rc);
-        return 1;
-    }
-
+    /* Validate and prepare summary BEFORE atomic file commit so no artifact is written on failure. */
     memset(&sum, 0, sizeof(sum));
     rc = xring_csdsp_parse_wmfw(wmfw, wmfw_len, XRING_CSDSP_TARGET_AUTO,
-                                XRING_CSDSP_VAL_DEFAULT_VALIDATE, &sum, NULL, 0u);
+                                XRING_CSDSP_VAL_DEFAULT_VALIDATE, &sum, err, sizeof(err));
+    if (rc != 0) {
+        free(wmfw);
+        fprintf(stderr, "error: internal pre-write summary parse failed: %s (%d)\n",
+                err[0] ? err : xring_csdsp_strerror(rc), rc);
+        return (rc == -ENOMEM) ? 1 : 2;
+    }
+
+    memset(&wopts, 0, sizeof(wopts));
+    wopts.flags = XRING_CSDSP_WRITE_FLAG_ALLOW_NEW_WMFW |
+                  (force_overwrite ? XRING_CSDSP_WRITE_FLAG_FORCE : 0u);
+
+    rc = xring_csdsp_write_file_safe(out_path, wmfw, wmfw_len, &wopts);
     free(wmfw);
     if (rc != 0) {
-        fprintf(stderr, "error: internal post-write summary parse failed: %s (%d)\n",
-                xring_csdsp_strerror(rc), rc);
+        fprintf(stderr, "error: failed to write '%s': %s (%d)\n",
+                out_path, xring_csdsp_strerror(rc), rc);
         return 1;
     }
 

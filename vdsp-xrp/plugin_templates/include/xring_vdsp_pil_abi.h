@@ -30,6 +30,10 @@
 #define XRING_VDSP_PIL_BUF_WRITE         0x2u
 #define XRING_VDSP_PIL_BUF_RW            0x3u
 
+#define XRING_VDSP_PIL_SRAM_FLAG_INPUT   0u
+#define XRING_VDSP_PIL_SRAM_FLAG_OUTPUT  1u
+#define XRING_VDSP_PIL_SRAM_FLAG_INOUT   2u
+
 /* Sentinel magic "XVPS" (XRING VDSP PIL Smoke) returned in out_data[0..3]. */
 #define XRING_VDSP_PIL_SMOKE_MAGIC       0x58565053u
 

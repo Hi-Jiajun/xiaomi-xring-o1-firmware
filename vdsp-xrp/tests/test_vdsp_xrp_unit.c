@@ -1958,10 +1958,9 @@ static int spy_mmap(void *ctx, int fd, size_t len, void **out_addr)
 static int spy_munmap(void *ctx, void *addr, size_t len)
 {
     submit_spy_ctx_t *s = (submit_spy_ctx_t *)ctx;
-    int rc = s->inner.munmap_fn(s->inner.user_ctx, addr, len);
-    if (s->force_pos_munmap && rc == 0)
+    if (s->force_pos_munmap)
         return 1;
-    return rc;
+    return s->inner.munmap_fn(s->inner.user_ctx, addr, len);
 }
 
 static void init_spy_ops(submit_spy_ctx_t *spy, const xring_vdsp_dev_ops_t *inner,
@@ -1989,13 +1988,15 @@ static bool mock_is_zero_leak(const xring_vdsp_mock_xvp_dev_t *m)
             m->cpu_mapped_dmabufs == 0 &&
             m->active_tasks == 0 &&
             m->loaded_pil_slots == 0 &&
+            m->deferred_reclaim_pending == 0 &&
             m->queue_fd_mask == 0u &&
             m->mdr_fd_mask == 0u &&
             m->heap_fd_mask == 0u &&
             m->dmabuf_fd_mask == 0u &&
             m->sync_before_map_violations == 0u &&
             m->close_while_mapped_violations == 0u &&
-            m->close_while_cpu_mapped_violations == 0u);
+            m->close_while_cpu_mapped_violations == 0u &&
+            m->unmap_while_pil_loaded_violations == 0u);
 }
 
 static void test_xvp_queue_dmabuf_and_submit(const char *tmp_dir)
@@ -2643,10 +2644,32 @@ static void test_xvp_queue_dmabuf_and_submit(const char *tmp_dir)
               "OS4 total_cycle==0 & profile_info==0 falls back to com_param.cycle");
 
         spy.override_cycle_mode = 0u;
-        spy.force_pos_munmap = true;
-        CHECK(xring_vdsp_submit_and_wait(&req, &rep) == -EPROTO && !rep.submitted_ok &&
-              mock_is_zero_leak(&mock),
-              "bogus positive munmap_fn return fails closed -EPROTO");
+        {
+            /* Isolate bogus positive munmap_fn test: P1-05/B3 retains CPU mapping & dmabuf_fd for retry. */
+            xring_vdsp_mock_xvp_dev_t pmock;
+            xring_vdsp_dev_ops_t pmops, psops;
+            submit_spy_ctx_t pspy;
+            xring_vdsp_submit_req_t preq_pos = req;
+            uint32_t prem = 0u;
+            CHECK(xring_vdsp_mock_dev_init(&pmock) == 0, "init isolated mock for bogus positive munmap");
+            xring_vdsp_mock_dev_ops(&pmock, &pmops);
+            init_spy_ops(&pspy, &pmops, &psops);
+            pspy.force_pos_munmap = true;
+            preq_pos.ops = &psops;
+            CHECK(xring_vdsp_submit_and_wait(&preq_pos, &rep) == -EPROTO && !rep.submitted_ok &&
+                  rep.cleanup_error_code == -EPROTO &&
+                  rep.deferred_release_pending &&
+                  pmock.open_queue_fds == 0 && pmock.mapped_dmabufs == 0 &&
+                  pmock.cpu_mapped_dmabufs == 2 && pmock.open_dmabuf_fds == 2 &&
+                  pmock.close_while_cpu_mapped_violations == 0u &&
+                  xring_vdsp_deferred_reclaim_count(&psops) == 2u,
+                  "bogus positive munmap_fn return fails closed -EPROTO and retains records for retry");
+            pspy.force_pos_munmap = false;
+            CHECK(xring_vdsp_retry_deferred_reclaim(&psops, &prem) == 0 && prem == 0u &&
+                  xring_vdsp_deferred_reclaim_count(&psops) == 0u && mock_is_zero_leak(&pmock),
+                  "retry after clearing bogus positive munmap_fn recovers all CPU maps and dmabufs cleanly");
+            xring_vdsp_mock_dev_destroy(&pmock);
+        }
 
         spy.force_pos_munmap = false;
         spy.force_pos_close = true;
@@ -2655,6 +2678,12 @@ static void test_xvp_queue_dmabuf_and_submit(const char *tmp_dir)
               "bogus positive close_fn return fails closed -EPROTO");
 
         spy.force_pos_close = false;
+        {
+            uint32_t srem = 0u;
+            (void)xring_vdsp_retry_deferred_reclaim(&sops, &srem);
+            CHECK(srem == 0u && xring_vdsp_deferred_reclaim_count(&sops) == 0u,
+                  "drain custom-ops stale queue entry after bogus positive close_fn test");
+        }
         spy.force_pos_mmap = true;
         CHECK(xring_vdsp_submit_and_wait(&req, &rep) == -EPROTO && !rep.submitted_ok &&
               mock_is_zero_leak(&mock),
@@ -2747,8 +2776,9 @@ static void test_xvp_queue_dmabuf_and_submit(const char *tmp_dir)
 
     mock.inject_zero_msg_id = true;
     CHECK(xring_vdsp_submit_and_wait(&req, &rep) == -EPROTO &&
-          rep.map_count == 2u && rep.unmap_count == 2u && mock_is_zero_leak(&mock),
-          "fault: bogus msg_id==0 rejected -EPROTO with zero leak");
+          rep.enqueued && rep.unmap_deferred_to_release &&
+          rep.map_count == 2u && rep.unmap_count == 0u && mock_is_zero_leak(&mock),
+          "fault: bogus msg_id==0 rejected -EPROTO and defers unmap SMMU-safely with zero leak");
     mock.inject_zero_msg_id = false;
 
     mock.inject_wrong_wait_msg_id = true;
@@ -2964,6 +2994,25 @@ static size_t build_synth_xtlib_4phdr_elf32(
         wr_le32(buf + ph_base + 3u * 32u + 24u, 6u);
         wr_le32(buf + ph_base + 3u * 32u + 28u, 0x80u);
     }
+
+    /* Populate valid Xtensa entry opcodes (0x36) & CONST16 pair in PH[0] .text (0x100..0x17F). */
+    buf[0x100u + 0x00u] = 0x36u; /* _pil_init */
+    buf[0x100u + 0x20u] = 0x36u; /* pil_start (e_entry) */
+    buf[0x100u + 0x24u] = 0x24u; /* const16 a2, hi16(0x02000000) */
+    buf[0x100u + 0x25u] = 0x00u;
+    buf[0x100u + 0x26u] = 0x02u;
+    buf[0x100u + 0x27u] = 0x24u; /* const16 a2, lo16(0x02000000) */
+    buf[0x100u + 0x28u] = 0x00u;
+    buf[0x100u + 0x29u] = 0x00u;
+    buf[0x100u + 0x40u] = 0x36u; /* _pil_fini */
+
+    /* Populate matching CONST16 ALT/OP relocation pair in .rela.got (0x260..0x277). */
+    wr_le32(buf + 0x260u + 0u,  0x01000024u);
+    wr_le32(buf + 0x260u + 4u,  35u);          /* R_XTENSA_SLOT0_ALT */
+    wr_le32(buf + 0x260u + 8u,  0x02000000u);
+    wr_le32(buf + 0x260u + 12u, 0x01000027u);
+    wr_le32(buf + 0x260u + 16u, 20u);          /* R_XTENSA_SLOT0_OP */
+    wr_le32(buf + 0x260u + 20u, 0x02000000u);
 
     /* .dynamic entries (12 slots max in 0x60 B) */
     p = dyn_off;
@@ -3246,25 +3295,51 @@ static void test_handshake_and_pil_lifecycle(const char *tmp_dir)
               "posix handshake on missing dev fails closed -ENOENT");
     }
 
-    /* 2. #218/#229 reproduction: strict_sram_cmd_dispatch rejects cmd_type=0 with silent hang! */
+    /* 2. P1-02: submit_and_wait refuses strict sram.bin backend BEFORE ENQUEUE (-EOPNOTSUPP),
+     *    and rejects stock sram.bin cmd_type (0x21/0x31/0x41/0x51) BEFORE open()! */
     {
         xring_vdsp_submit_req_t sreq;
         xring_vdsp_submit_report_t srep;
+        uint64_t enq_before = mock.enqueue_calls;
+        uint64_t open_before = mock.open_calls;
+        static const uint32_t stock_cmds[5] = {
+            XRING_VDSP_CMD_TYPE_HANDSHAKE_REQ,
+            XRING_VDSP_CMD_TYPE_HANDSHAKE_RESP,
+            XRING_VDSP_CMD_TYPE_PIL_REGISTER,
+            XRING_VDSP_CMD_TYPE_RUN_OPS,
+            XRING_VDSP_CMD_TYPE_PIL_UNLOAD,
+        };
+        size_t sci;
+
         for (i = 0u; i < sizeof(in_buf); ++i)
             in_buf[i] = (uint8_t)((i * 13u + 7u) & 0xFFu);
         memset(&sreq, 0, sizeof(sreq));
         sreq.ops = &mops;
-        sreq.cmd_type = 0u;
+        sreq.cmd_type = XRING_VDSP_CMD_TYPE_OPEN_DIAG;
         sreq.in_data = in_buf;
         sreq.in_len = sizeof(in_buf);
         sreq.out_data = out_buf;
         sreq.out_cap = sizeof(out_buf);
         sreq.timeout_ms = 100u;
-        CHECK(xring_vdsp_submit_and_wait(&sreq, &srep) == -ETIMEDOUT &&
-              srep.timed_out && srep.cancel_attempted && srep.cancel_rc == -EBUSY &&
-              srep.cancel_busy && srep.unmap_deferred_to_release &&
-              mock_is_zero_leak(&mock),
-              "#218/#229 repro: strict sram.bin cmd_type=0 causes -ETIMEDOUT + -EBUSY + SMMU-safe defer");
+        CHECK(xring_vdsp_submit_and_wait(&sreq, &srep) == -EOPNOTSUPP &&
+              !srep.submitted_ok && !srep.enqueued && srep.map_count == 0u &&
+              strcmp(srep.stage, "backend_compat") == 0 &&
+              mock.enqueue_calls == enq_before && mock_is_zero_leak(&mock),
+              "P1-02: submit_and_wait blocks cmd_type=0 against strict sram.bin backend before ENQUEUE");
+
+        open_before = mock.open_calls;
+        for (sci = 0u; sci < 5u; ++sci) {
+            sreq.cmd_type = stock_cmds[sci];
+            CHECK(xring_vdsp_submit_and_wait(&sreq, &srep) == -EOPNOTSUPP &&
+                  !srep.submitted_ok && strcmp(srep.stage, "protocol_contract") == 0 &&
+                  mock.open_calls == open_before && mock_is_zero_leak(&mock),
+                  "P1-02: submit_and_wait rejects stock sram.bin cmd_type before open()");
+        }
+        sreq.cmd_type = 0x77u;
+        CHECK(xring_vdsp_submit_and_wait(&sreq, &srep) == -EINVAL &&
+              !srep.submitted_ok && strcmp(srep.stage, "protocol_contract") == 0 &&
+              mock.open_calls == open_before && mock_is_zero_leak(&mock),
+              "P1-02: submit_and_wait rejects non-zero unknown cmd_type before open()");
     }
 
     /* 3. Full PIL lifecycle (0x21 -> 0x31 -> 0x41 -> 0x51) with valid 4-PHDR ELF + DMA-BUF XOR! */
@@ -4223,6 +4298,2284 @@ static int count_open_fds(void)
     return cnt;
 }
 
+static void test_write_file_safe_protection(const char *tmp_dir)
+{
+    char dir[512], sub[576], in_p[640], in_alias[640], in_hl[640];
+    char out_p[640], wmfw_p[640], sram_p[640], renamed_elf[640], renamed_wmfw[640];
+    const uint8_t orig_in[] = "LUT_3D_SIZE 2\n";
+    const uint8_t pay_a[] = "VDSP_OUT_A";
+    const uint8_t pay_b[] = "VDSP_OUT_B";
+    const uint8_t elf_hdr[] = {0x7fu, 'E', 'L', 'F', 1, 1, 1, 0};
+    const uint8_t wmfw_hdr[] = {'W', 'M', 'F', 'W', 0, 0, 0, 0};
+    const char *prot[1];
+    xring_vdsp_write_opts_t opts;
+    uint8_t *rd = NULL;
+    size_t rlen = 0u;
+
+    CHECK(snprintf(dir, sizeof(dir), "%s/safe_io", tmp_dir) < (int)sizeof(dir), "safe_io path");
+    CHECK(snprintf(sub, sizeof(sub), "%s/sub", dir) < (int)sizeof(sub), "safe_io sub path");
+    (void)mkdir(tmp_dir, 0755);
+    (void)mkdir(dir, 0755);
+    (void)mkdir(sub, 0755);
+
+    CHECK(snprintf(in_p, sizeof(in_p), "%s/in.cube", dir) < (int)sizeof(in_p), "in path");
+    CHECK(snprintf(in_alias, sizeof(in_alias), "%s/sub/../in.cube", dir) < (int)sizeof(in_alias), "alias path");
+    CHECK(snprintf(in_hl, sizeof(in_hl), "%s/in_hl.cube", dir) < (int)sizeof(in_hl), "hl path");
+    CHECK(snprintf(out_p, sizeof(out_p), "%s/out.xl3d", dir) < (int)sizeof(out_p), "out path");
+    CHECK(snprintf(wmfw_p, sizeof(wmfw_p), "%s/base.wmfw", dir) < (int)sizeof(wmfw_p), "wmfw path");
+    CHECK(snprintf(sram_p, sizeof(sram_p), "%s/sram.bin", dir) < (int)sizeof(sram_p), "sram path");
+    CHECK(snprintf(renamed_elf, sizeof(renamed_elf), "%s/renamed_elf.bin", dir) < (int)sizeof(renamed_elf), "elf path");
+    CHECK(snprintf(renamed_wmfw, sizeof(renamed_wmfw), "%s/renamed_wmfw.bin", dir) < (int)sizeof(renamed_wmfw), "rwmfw path");
+
+    (void)unlink(in_p); (void)unlink(in_hl); (void)unlink(out_p);
+    (void)unlink(wmfw_p); (void)unlink(sram_p);
+    (void)unlink(renamed_elf); (void)unlink(renamed_wmfw);
+
+    CHECK(xring_vdsp_write_file_atomic(in_p, orig_in, sizeof(orig_in) - 1u) == 0, "seed input");
+    CHECK(link(in_p, in_hl) == 0, "link input hardlink");
+
+    memset(&opts, 0, sizeof(opts));
+    opts.flags = (1u << 28);
+    CHECK(xring_vdsp_write_file_safe(out_p, pay_a, sizeof(pay_a), &opts) == -EINVAL, "bad flags");
+
+    /* Default denies overwrite (-EEXIST), FORCE allows ordinary file */
+    CHECK(xring_vdsp_write_file_safe(out_p, pay_a, sizeof(pay_a), NULL) == 0, "first safe write");
+    CHECK(xring_vdsp_write_file_safe(out_p, pay_b, sizeof(pay_b), NULL) == -EEXIST, "deny overwrite default");
+    memset(&opts, 0, sizeof(opts));
+    opts.flags = XRING_VDSP_WRITE_FLAG_FORCE;
+    CHECK(xring_vdsp_write_file_safe(out_p, pay_b, sizeof(pay_b), &opts) == 0, "force overwrite ordinary");
+    CHECK(xring_vdsp_read_file_bounded(out_p, 128u, &rd, &rlen) == 0, "read back forced");
+    CHECK(rlen == sizeof(pay_b) && memcmp(rd, pay_b, sizeof(pay_b)) == 0, "forced bytes match");
+    free(rd); rd = NULL;
+
+    /* Protected input collision refused even with FORCE */
+    prot[0] = in_p;
+    opts.protected_inputs = prot;
+    opts.protected_input_count = 1u;
+    CHECK(xring_vdsp_write_file_safe(in_p, pay_b, sizeof(pay_b), &opts) == -EPERM, "refuse exact input");
+    CHECK(xring_vdsp_write_file_safe(in_alias, pay_b, sizeof(pay_b), &opts) == -EPERM, "refuse alias input");
+    CHECK(xring_vdsp_write_file_safe(in_hl, pay_b, sizeof(pay_b), &opts) == -EPERM, "refuse hardlink input");
+
+    /* Base firmware filenames & headers refused even with FORCE */
+    memset(&opts, 0, sizeof(opts));
+    opts.flags = XRING_VDSP_WRITE_FLAG_FORCE;
+    CHECK(xring_vdsp_write_file_safe(wmfw_p, pay_a, sizeof(pay_a), &opts) == -EPERM, "refuse wmfw name");
+    CHECK(xring_vdsp_write_file_safe(sram_p, pay_a, sizeof(pay_a), &opts) == -EPERM, "refuse sram.bin name");
+    CHECK(xring_vdsp_write_file_atomic(renamed_elf, elf_hdr, sizeof(elf_hdr)) == 0, "seed elf");
+    CHECK(xring_vdsp_write_file_atomic(renamed_wmfw, wmfw_hdr, sizeof(wmfw_hdr)) == 0, "seed wmfw");
+    CHECK(xring_vdsp_write_file_safe(renamed_elf, pay_b, sizeof(pay_b), &opts) == -EPERM, "refuse elf magic");
+    CHECK(xring_vdsp_write_file_safe(renamed_wmfw, pay_b, sizeof(pay_b), &opts) == -EPERM, "refuse wmfw magic");
+    CHECK(xring_vdsp_read_file_bounded(renamed_elf, 128u, &rd, &rlen) == 0, "verify elf intact");
+    CHECK(rlen == sizeof(elf_hdr) && memcmp(rd, elf_hdr, sizeof(elf_hdr)) == 0, "elf bytes intact");
+    free(rd); rd = NULL;
+
+    (void)unlink(in_p); (void)unlink(in_hl); (void)unlink(out_p);
+    (void)unlink(wmfw_p); (void)unlink(sram_p);
+    (void)unlink(renamed_elf); (void)unlink(renamed_wmfw);
+    (void)rmdir(sub); (void)rmdir(dir);
+}
+
+static void test_p1_01_02_03_protocol_and_smoke_contracts(void)
+{
+    xring_vdsp_mock_xvp_dev_t mock;
+    xring_vdsp_dev_ops_t mops;
+    xring_vdsp_submit_req_t sreq;
+    xring_vdsp_submit_report_t srep;
+    uint8_t in64[64], out64[64];
+    uint8_t elf[0x500];
+    size_t i;
+
+    CHECK(xring_vdsp_mock_dev_init(&mock) == 0, "p1_01_03 mock init");
+    xring_vdsp_mock_dev_ops(&mock, &mops);
+    for (i = 0u; i < sizeof(in64); ++i)
+        in64[i] = (uint8_t)((i * 41u + 9u) & 0xFFu);
+
+    /* P1-01: Generic XRP reply verification rejects cmd_num!=1, cmd_type mismatch,
+     *        cmd_status!=0, short inline, bad magic, inline_status!=0, bad valid_len,
+     *        and CRC mismatch, wiping caller out_data and keeping out_bytes == 0. */
+    memset(&sreq, 0, sizeof(sreq));
+    sreq.ops = &mops;
+    sreq.in_data = in64;
+    sreq.in_len = sizeof(in64);
+    sreq.out_data = out64;
+    sreq.out_cap = sizeof(out64);
+    sreq.timeout_ms = 250u;
+
+    /* 1a. Multi-command reply (cmd_num=2) rejected with -EPROTO */
+    memset(out64, 0xEE, sizeof(out64));
+    mock.inject_reply_cmd_num = 2u;
+    CHECK(xring_vdsp_submit_and_wait(&sreq, &srep) == -EPROTO &&
+          !srep.submitted_ok && srep.out_bytes == 0u &&
+          strcmp(srep.stage, "wait_reply") == 0 && mock_is_zero_leak(&mock),
+          "P1-01: reply cmd_num=2 rejected with -EPROTO");
+    mock.inject_reply_cmd_num = 0u;
+
+    /* 1b. Reply cmd_type mismatch rejected with -EPROTO */
+    memset(out64, 0xEE, sizeof(out64));
+    mock.inject_reply_cmd_type_override = true;
+    mock.inject_reply_cmd_type = 0x99u;
+    CHECK(xring_vdsp_submit_and_wait(&sreq, &srep) == -EPROTO &&
+          !srep.submitted_ok && srep.out_bytes == 0u && out64[0] == 0u &&
+          strcmp(srep.stage, "reply_cmd_type") == 0 && mock_is_zero_leak(&mock),
+          "P1-01: reply cmd_type mismatch rejected and wipes output");
+    mock.inject_reply_cmd_type_override = false;
+
+    /* 1c. Non-zero cmd_status rejected with -EIO and prevents output publish */
+    memset(out64, 0xEE, sizeof(out64));
+    mock.inject_reply_cmd_status = 7u;
+    CHECK(xring_vdsp_submit_and_wait(&sreq, &srep) == -EIO &&
+          !srep.submitted_ok && srep.cmd_status == 7u && srep.out_bytes == 0u &&
+          out64[0] == 0u && strcmp(srep.stage, "reply_status") == 0 &&
+          mock_is_zero_leak(&mock),
+          "P1-01: non-zero cmd_status rejected with -EIO and no output published");
+    mock.inject_reply_cmd_status = 0u;
+
+    /* 1d. Short inline envelope rejected with -EPROTO */
+    memset(out64, 0xEE, sizeof(out64));
+    mock.inject_reply_short_inline = true;
+    CHECK(xring_vdsp_submit_and_wait(&sreq, &srep) == -EPROTO &&
+          !srep.submitted_ok && srep.out_bytes == 0u && out64[0] == 0u &&
+          strcmp(srep.stage, "reply_envelope") == 0 && mock_is_zero_leak(&mock),
+          "P1-01: short inline envelope rejected with -EPROTO");
+    mock.inject_reply_short_inline = false;
+
+    /* 1e. Bad inline magic rejected with -EPROTO */
+    memset(out64, 0xEE, sizeof(out64));
+    mock.inject_reply_inline_magic = 0xDEADBEEFu;
+    CHECK(xring_vdsp_submit_and_wait(&sreq, &srep) == -EPROTO &&
+          !srep.submitted_ok && srep.out_bytes == 0u && out64[0] == 0u &&
+          strcmp(srep.stage, "reply_magic") == 0 && mock_is_zero_leak(&mock),
+          "P1-01: bad inline magic rejected with -EPROTO");
+    mock.inject_reply_inline_magic = 0u;
+
+    /* 1f. Non-zero inline status word rejected with -EIO */
+    memset(out64, 0xEE, sizeof(out64));
+    mock.inject_reply_inline_status = 3u;
+    CHECK(xring_vdsp_submit_and_wait(&sreq, &srep) == -EIO &&
+          !srep.submitted_ok && srep.out_bytes == 0u && out64[0] == 0u &&
+          strcmp(srep.stage, "reply_inline_status") == 0 && mock_is_zero_leak(&mock),
+          "P1-01: non-zero inline status word rejected with -EIO");
+    mock.inject_reply_inline_status = 0u;
+
+    /* 1g. Oversized or truncated valid_len rejected with -EPROTO */
+    memset(out64, 0xEE, sizeof(out64));
+    mock.inject_reply_valid_len_override = true;
+    mock.inject_reply_valid_len = 65u;
+    CHECK(xring_vdsp_submit_and_wait(&sreq, &srep) == -EPROTO &&
+          !srep.submitted_ok && srep.out_bytes == 0u && out64[0] == 0u &&
+          strcmp(srep.stage, "reply_len") == 0 && mock_is_zero_leak(&mock),
+          "P1-01: valid_len > out_cap rejected with -EPROTO");
+    mock.inject_reply_valid_len = 32u;
+    CHECK(xring_vdsp_submit_and_wait(&sreq, &srep) == -EPROTO &&
+          !srep.submitted_ok && srep.out_bytes == 0u && out64[0] == 0u &&
+          strcmp(srep.stage, "reply_len") == 0 && mock_is_zero_leak(&mock),
+          "P1-01: truncated valid_len < in_len rejected with -EPROTO");
+    mock.inject_reply_valid_len_override = false;
+
+    /* 1h. CRC-32 mismatch rejected with -EBADMSG and wipes out_data */
+    memset(out64, 0xEE, sizeof(out64));
+    mock.inject_reply_bad_crc = true;
+    CHECK(xring_vdsp_submit_and_wait(&sreq, &srep) == -EBADMSG &&
+          !srep.submitted_ok && srep.out_bytes == 0u && srep.out_crc32 == 0u &&
+          out64[0] == 0u && strcmp(srep.stage, "reply_crc") == 0 &&
+          mock_is_zero_leak(&mock),
+          "P1-01: output CRC mismatch rejected with -EBADMSG and wipes output");
+    mock.inject_reply_bad_crc = false;
+
+    /* 1i. Smaller out_cap than in_len rejected up front with -ERANGE (no truncation) */
+    sreq.out_cap = 32u;
+    CHECK(xring_vdsp_submit_and_wait(&sreq, &srep) == -ERANGE &&
+          !srep.submitted_ok && strcmp(srep.stage, "validate") == 0 &&
+          mock_is_zero_leak(&mock),
+          "P1-01: out_cap < in_len rejected up front with -ERANGE");
+    sreq.out_cap = sizeof(out64);
+
+    /* P1-03: PIL Smoke bufferless probe vs exact equal-length <= 65536 data op (reject 65537!). */
+    mock.strict_sram_cmd_dispatch = true;
+    CHECK(build_synth_xtlib_4phdr_elf32(elf, sizeof(elf), 7u, false, false, false, false, 0x03000060u) == sizeof(elf),
+          "P1-03: build 4-PHDR ELF for smoke checks");
+    {
+        uint8_t *buf_max = (uint8_t *)malloc(65537u);
+        uint8_t *out_max = (uint8_t *)calloc(1u, 65537u);
+        xring_vdsp_pil_run_req_t preq;
+        xring_vdsp_pil_run_report_t prep;
+        uint64_t opens_before;
+
+        CHECK(buf_max != NULL && out_max != NULL, "P1-03: alloc 65537B buffers");
+        if (buf_max && out_max) {
+            for (i = 0u; i < 65537u; ++i)
+                buf_max[i] = (uint8_t)((i * 19u + 5u) & 0xFFu);
+
+            /* 3a. Exact 65536B boundary PASSES with full byte-for-byte XOR integrity */
+            memset(&preq, 0, sizeof(preq));
+            preq.ops = &mops;
+            preq.elf_data = elf;
+            preq.elf_len = sizeof(elf);
+            preq.entry_name = "open_pil_smoke";
+            preq.seed = 0x11223344u;
+            preq.in_data = buf_max;
+            preq.in_len = 65536u;
+            preq.out_data = out_max;
+            preq.out_cap = 65536u;
+            preq.timeout_ms = 500u;
+            CHECK(xring_vdsp_pil_run(&preq, &prep) == 0 &&
+                  prep.run_ok && prep.exec_ok && prep.in_bytes == 65536u &&
+                  prep.out_bytes == 65536u && mock_is_zero_leak(&mock),
+                  "P1-03: open_pil_smoke exact 65536B data op succeeds");
+            {
+                bool all_match = true;
+                for (i = 0u; i < 65536u; ++i) {
+                    if (out_max[i] != (uint8_t)(buf_max[i] ^ (uint8_t)((0x44u + (i & 0xFFu)) & 0xFFu))) {
+                        all_match = false;
+                        break;
+                    }
+                }
+                CHECK(all_match, "P1-03: all 65536 output bytes match XOR expectation");
+            }
+
+            /* 3b. 65537B REJECTED up front (-ERANGE) on open_pil_smoke before open()! */
+            opens_before = mock.open_calls;
+            preq.in_len = 65537u;
+            preq.out_cap = 65537u;
+            CHECK(xring_vdsp_pil_run(&preq, &prep) == -ERANGE &&
+                  !prep.run_ok && prep.out_bytes == 0u &&
+                  mock.open_calls == opens_before && mock_is_zero_leak(&mock),
+                  "P1-03: open_pil_smoke rejects 65537B with -ERANGE before open()");
+
+            /* 3c. Even with custom entry_name bypassing host name check, mock 0x41 rejects 65537B! */
+            memset(out_max, 0xCC, 65537u);
+            preq.entry_name = "custom_smoke_alias";
+            CHECK(xring_vdsp_pil_run(&preq, &prep) == -EIO &&
+                  !prep.run_ok && !prep.exec_ok && prep.exec_cmd_status != 0u &&
+                  prep.out_bytes == 0u && out_max[0] == 0u &&
+                  strcmp(prep.stage, "exec_status") == 0 && mock_is_zero_leak(&mock),
+                  "P1-03: mock 0x41 smoke handler rejects 65537B without silent truncation");
+
+            /* 3d. Unequal input/output lengths rejected both on open_pil_smoke and custom alias */
+            preq.entry_name = "open_pil_smoke";
+            preq.in_len = 128u;
+            preq.out_cap = 64u;
+            opens_before = mock.open_calls;
+            CHECK(xring_vdsp_pil_run(&preq, &prep) == -EINVAL &&
+                  mock.open_calls == opens_before && mock_is_zero_leak(&mock),
+                  "P1-03: open_pil_smoke rejects unequal in_len=128 != out_cap=64");
+            preq.entry_name = "custom_smoke_alias";
+            CHECK(xring_vdsp_pil_run(&preq, &prep) == -EIO &&
+                  prep.exec_cmd_status != 0u && prep.out_bytes == 0u &&
+                  mock_is_zero_leak(&mock),
+                  "P1-03: mock 0x41 smoke rejects unequal in_len=128 != out_cap=64");
+
+            /* 3e. One-sided buffer (1-buffer) rejected on both open_pil_smoke and custom alias */
+            preq.entry_name = "open_pil_smoke";
+            preq.in_data = buf_max;
+            preq.in_len = 64u;
+            preq.out_data = NULL;
+            preq.out_cap = 0u;
+            CHECK(xring_vdsp_pil_run(&preq, &prep) == -EINVAL && mock_is_zero_leak(&mock),
+                  "P1-03: open_pil_smoke rejects input-only 1-buffer request");
+            preq.entry_name = "custom_smoke_alias";
+            CHECK(xring_vdsp_pil_run(&preq, &prep) == -EIO &&
+                  prep.exec_cmd_status != 0u && mock_is_zero_leak(&mock),
+                  "P1-03: mock 0x41 smoke rejects 1-buffer request");
+
+            preq.entry_name = "open_pil_smoke";
+            preq.in_data = NULL;
+            preq.in_len = 0u;
+            preq.out_data = out_max;
+            preq.out_cap = 64u;
+            CHECK(xring_vdsp_pil_run(&preq, &prep) == -EINVAL && mock_is_zero_leak(&mock),
+                  "P1-03: open_pil_smoke rejects output-only 1-buffer request");
+
+            /* 3f. 3-buffer (--aux) rejected on open_pil_smoke and custom alias */
+            preq.in_data = buf_max;
+            preq.in_len = 64u;
+            preq.out_data = out_max;
+            preq.out_cap = 64u;
+            preq.aux_data = buf_max;
+            preq.aux_len = 64u;
+            CHECK(xring_vdsp_pil_run(&preq, &prep) == -EINVAL && mock_is_zero_leak(&mock),
+                  "P1-03: open_pil_smoke rejects 3-buffer (aux) request");
+            preq.entry_name = "custom_smoke_alias";
+            CHECK(xring_vdsp_pil_run(&preq, &prep) == -EIO &&
+                  prep.exec_cmd_status != 0u && mock_is_zero_leak(&mock),
+                  "P1-03: mock 0x41 smoke rejects 3-buffer request");
+        }
+        free(out_max);
+        free(buf_max);
+    }
+
+    xring_vdsp_mock_dev_destroy(&mock);
+}
+
+typedef struct {
+    xring_vdsp_mock_xvp_dev_t *mock;
+    xring_vdsp_dev_ops_t       inner;
+    bool                       clear_timeout_after_0x31_drain;
+    bool                       arm_zero_msg_id_after_0x31_wait;
+} b1_oneshot_ctx_t;
+
+static int b1_oneshot_open(void *ctx, const char *path, xring_vdsp_dev_node_info_t *opt_info)
+{
+    b1_oneshot_ctx_t *c = (b1_oneshot_ctx_t *)ctx;
+    return c->inner.open_chr_fn(c->inner.user_ctx, path, opt_info);
+}
+
+static int b1_oneshot_close(void *ctx, int fd)
+{
+    b1_oneshot_ctx_t *c = (b1_oneshot_ctx_t *)ctx;
+    return c->inner.close_fn(c->inner.user_ctx, fd);
+}
+
+static int b1_oneshot_mmap(void *ctx, int fd, size_t len, void **out_addr)
+{
+    b1_oneshot_ctx_t *c = (b1_oneshot_ctx_t *)ctx;
+    return c->inner.mmap_fn(c->inner.user_ctx, fd, len, out_addr);
+}
+
+static int b1_oneshot_munmap(void *ctx, void *addr, size_t len)
+{
+    b1_oneshot_ctx_t *c = (b1_oneshot_ctx_t *)ctx;
+    return c->inner.munmap_fn(c->inner.user_ctx, addr, len);
+}
+
+static int b1_oneshot_ioctl(void *ctx, int fd, uint32_t req, void *arg)
+{
+    b1_oneshot_ctx_t *c = (b1_oneshot_ctx_t *)ctx;
+    int rc = c->inner.ioctl_fn(c->inner.user_ctx, fd, req, arg);
+    if (rc == 0 && req == XRING_VDSP_IOC_WAIT && arg) {
+        const struct xring_vdsp_xvp_task_info *ti = (const struct xring_vdsp_xvp_task_info *)arg;
+        if (ti->cmds.cmd_type == XRING_VDSP_CMD_TYPE_PIL_REGISTER) {
+            if (c->clear_timeout_after_0x31_drain) {
+                c->mock->inject_timeout = false;
+                c->mock->inject_cancel_busy = false;
+                c->mock->inject_cancel_busy_drain_ok = false;
+                c->clear_timeout_after_0x31_drain = false;
+            }
+            if (c->arm_zero_msg_id_after_0x31_wait) {
+                c->mock->inject_zero_msg_id_enqueued = true;
+                c->arm_zero_msg_id_after_0x31_wait = false;
+            }
+        }
+    }
+    return rc;
+}
+
+typedef struct {
+    pthread_mutex_t lock;
+    const char     *tmp_dir;
+    uint32_t        seq;
+    uint32_t        next_msg_id;
+    uint32_t        last_in_len;
+    int             last_dmabuf_fd;
+    bool            inject_timeout;
+    bool            inject_cancel_busy;
+    bool            inject_close_fd_on_wait;
+    bool            inject_close_heap_on_alloc;
+    bool            inject_close_dmabuf_on_alloc;
+    bool            inject_close_xvp_on_unmap;
+    bool            inject_reuse_dmabuf_on_unmap;
+    int             reused_dmabuf_fd;
+    uint32_t        inject_bad_iova;
+    int             inject_unmap_err;
+    int             inject_munmap_err;
+} hybrid_posix_ctx_t;
+
+static int hybrid_posix_ioctl(void *ctx, int fd, uint32_t req, void *arg)
+{
+    hybrid_posix_ctx_t *h = (hybrid_posix_ctx_t *)ctx;
+
+    if (req == XRING_VDSP_DMA_HEAP_IOC_ALLOC) {
+        struct xring_vdsp_dma_heap_alloc_data *ad =
+            (struct xring_vdsp_dma_heap_alloc_data *)arg;
+        char path[512];
+        uint32_t id;
+        int dfd;
+        if (!ad || ad->len == 0u)
+            return -EINVAL;
+        pthread_mutex_lock(&h->lock);
+        id = ++h->seq;
+        pthread_mutex_unlock(&h->lock);
+        if (snprintf(path, sizeof(path), "%s/hposix_dmabuf_%u.tmp", h->tmp_dir, id) >= (int)sizeof(path))
+            return -ENAMETOOLONG;
+        dfd = open(path, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+        if (dfd < 0)
+            return (errno > 0) ? -errno : -EIO;
+        (void)unlink(path);
+        if (ftruncate(dfd, (off_t)ad->len) != 0) {
+            int err = (errno > 0) ? -errno : -EIO;
+            close(dfd);
+            return err;
+        }
+        {
+            bool close_heap = false;
+            bool close_dmabuf = false;
+            pthread_mutex_lock(&h->lock);
+            h->last_dmabuf_fd = dfd;
+            close_heap = h->inject_close_heap_on_alloc;
+            if (close_heap)
+                h->inject_close_heap_on_alloc = false;
+            close_dmabuf = h->inject_close_dmabuf_on_alloc;
+            if (close_dmabuf)
+                h->inject_close_dmabuf_on_alloc = false;
+            pthread_mutex_unlock(&h->lock);
+            if (close_heap)
+                (void)close(fd);
+            if (close_dmabuf)
+                (void)close(dfd);
+        }
+        ad->fd = (uint32_t)dfd;
+        return 0;
+    }
+    if (req == XRING_VDSP_DMA_BUF_IOC_SYNC)
+        return 0;
+    if (req == XRING_VDSP_IOC_MAP) {
+        struct xring_vdsp_xvp_memmap_info *mi = (struct xring_vdsp_xvp_memmap_info *)arg;
+        uint32_t id;
+        uint32_t bad_iova;
+        if (!mi)
+            return -EINVAL;
+        pthread_mutex_lock(&h->lock);
+        id = ++h->seq;
+        bad_iova = h->inject_bad_iova;
+        pthread_mutex_unlock(&h->lock);
+        mi->da = (bad_iova != 0u) ? bad_iova : (0x81000000u + (id & 0x0FFFu) * 0x10000u);
+        return 0;
+    }
+    if (req == XRING_VDSP_IOC_UNMAP) {
+        const struct xring_vdsp_xvp_memmap_info *um =
+            (const struct xring_vdsp_xvp_memmap_info *)arg;
+        int uerr = 0;
+        bool close_xvp = false;
+        bool reuse_db = false;
+        int db_fd = -1;
+        if (!um || um->fd < 0)
+            return 0;
+        pthread_mutex_lock(&h->lock);
+        uerr = h->inject_unmap_err;
+        close_xvp = h->inject_close_xvp_on_unmap;
+        if (close_xvp)
+            h->inject_close_xvp_on_unmap = false;
+        reuse_db = h->inject_reuse_dmabuf_on_unmap;
+        if (reuse_db) {
+            h->inject_reuse_dmabuf_on_unmap = false;
+            db_fd = h->last_dmabuf_fd;
+        }
+        pthread_mutex_unlock(&h->lock);
+        if (close_xvp)
+            (void)close(fd);
+        if (reuse_db && db_fd >= 0) {
+            int nfd = open("/dev/null", O_RDONLY | O_CLOEXEC);
+            if (nfd >= 0 && nfd != db_fd) {
+                int dfd = dup2(nfd, db_fd);
+                (void)close(nfd);
+                nfd = dfd;
+            }
+            pthread_mutex_lock(&h->lock);
+            h->reused_dmabuf_fd = nfd;
+            pthread_mutex_unlock(&h->lock);
+        }
+        return uerr;
+    }
+    if (req == XRING_VDSP_IOC_ENQUEUE) {
+        struct xring_vdsp_xvp_task_info *ti = (struct xring_vdsp_xvp_task_info *)arg;
+        if (!ti)
+            return -EINVAL;
+        pthread_mutex_lock(&h->lock);
+        ti->msg_id = ++h->next_msg_id;
+        h->last_in_len = (ti->cmds.dsp_cmds[0].buffer_num >= 2u)
+            ? ti->cmds.dsp_cmds[0].buffer[0].size : 0u;
+        pthread_mutex_unlock(&h->lock);
+        return 0;
+    }
+    if (req == XRING_VDSP_IOC_WAIT) {
+        struct xring_vdsp_xvp_task_info *ti = (struct xring_vdsp_xvp_task_info *)arg;
+        bool do_close, do_to;
+        uint32_t vlen, zcrc = 0u;
+        if (!ti)
+            return -EINVAL;
+        pthread_mutex_lock(&h->lock);
+        do_close = h->inject_close_fd_on_wait;
+        do_to = h->inject_timeout;
+        vlen = h->last_in_len;
+        if (do_close)
+            h->inject_close_fd_on_wait = false;
+        pthread_mutex_unlock(&h->lock);
+        if (do_close) {
+            (void)close(fd);
+            return -ETIMEDOUT;
+        }
+        if (do_to)
+            return -ETIMEDOUT;
+        if (vlen > 0u && vlen <= 256u) {
+            uint8_t zeros[256];
+            memset(zeros, 0, sizeof(zeros));
+            zcrc = xring_vdsp_crc32(zeros, (size_t)vlen);
+        } else {
+            vlen = 0u;
+        }
+        ti->cmds.cmd_type = XRING_VDSP_CMD_TYPE_OPEN_DIAG;
+        ti->cmds.cmd_num = 1u;
+        ti->cmds.dsp_cmds[0].status = 0u;
+        ti->cmds.dsp_cmds[0].out_data_size = XRING_VDSP_XVP_INLINE_OUTDATA_SZ;
+        wr_le32(ti->cmds.dsp_cmds[0].out_data + 0u, XRING_VDSP_XRP_INLINE_MAGIC);
+        wr_le32(ti->cmds.dsp_cmds[0].out_data + 4u, 0u);
+        wr_le32(ti->cmds.dsp_cmds[0].out_data + 8u, vlen);
+        wr_le32(ti->cmds.dsp_cmds[0].out_data + 12u, zcrc);
+        return 0;
+    }
+    if (req == XRING_VDSP_IOC_CANCEL) {
+        struct xring_vdsp_xvp_task_cancel *can = (struct xring_vdsp_xvp_task_cancel *)arg;
+        bool busy;
+        if (!can)
+            return -EINVAL;
+        pthread_mutex_lock(&h->lock);
+        busy = h->inject_cancel_busy;
+        pthread_mutex_unlock(&h->lock);
+        if (busy) {
+            can->status = 1u;
+            return -EBUSY;
+        }
+        can->status = 0u;
+        return 0;
+    }
+    return -ENOTTY;
+}
+
+static int hybrid_posix_munmap(void *ctx, void *addr, size_t len)
+{
+    hybrid_posix_ctx_t *h = (hybrid_posix_ctx_t *)ctx;
+    int err;
+    xring_vdsp_dev_ops_t pops;
+    pthread_mutex_lock(&h->lock);
+    err = h->inject_munmap_err;
+    pthread_mutex_unlock(&h->lock);
+    if (err != 0)
+        return err;
+    xring_vdsp_posix_dev_ops(&pops);
+    return pops.munmap_fn(NULL, addr, len);
+}
+
+typedef struct {
+    const xring_vdsp_dev_ops_t *pops;
+    const int                  *fds;
+    size_t                      start;
+    size_t                      end;
+    int                         first_err;
+} b2_close_worker_t;
+
+static void *b2_concurrent_close_thread(void *arg)
+{
+    b2_close_worker_t *w = (b2_close_worker_t *)arg;
+    size_t i;
+    for (i = w->start; i < w->end; ++i) {
+        int rc = w->pops->close_fn(NULL, w->fds[i]);
+        if (rc != 0 && w->first_err == 0)
+            w->first_err = rc;
+    }
+    return NULL;
+}
+
+/* ---- baseline.2 B2/B3 deterministic interleaving & fault-injection helpers ---- */
+
+typedef struct {
+    pthread_mutex_t lock;
+    pthread_cond_t  cv;
+    atomic_bool     fail_realloc;
+    atomic_uint     realloc_fail_hits;
+    bool            pause_once;
+    bool            paused;
+    bool            resume;
+    size_t          observed_batch_count;
+} b2_interleave_ctx_t;
+
+static void *b2_test_realloc_hook(void *ctx, void *ptr, size_t size)
+{
+    b2_interleave_ctx_t *ic = (b2_interleave_ctx_t *)ctx;
+    if (atomic_load(&ic->fail_realloc)) {
+        atomic_fetch_add(&ic->realloc_fail_hits, 1u);
+        return NULL;
+    }
+    return realloc(ptr, size);
+}
+
+static void b2_on_drain_unlocked_hook(void *ctx, size_t batch_count)
+{
+    b2_interleave_ctx_t *ic = (b2_interleave_ctx_t *)ctx;
+    pthread_mutex_lock(&ic->lock);
+    if (ic->pause_once) {
+        ic->pause_once = false;
+        ic->paused = true;
+        ic->observed_batch_count = batch_count;
+        pthread_cond_broadcast(&ic->cv);
+        while (!ic->resume)
+            pthread_cond_wait(&ic->cv, &ic->lock);
+    }
+    pthread_mutex_unlock(&ic->lock);
+}
+
+typedef struct {
+    const xring_vdsp_dev_ops_t *pops;
+    int                         rc;
+    uint32_t                    rem;
+} b2_reclaim_thread_arg_t;
+
+static void *b2_reclaim_worker(void *arg)
+{
+    b2_reclaim_thread_arg_t *ra = (b2_reclaim_thread_arg_t *)arg;
+    ra->rc = xring_vdsp_retry_deferred_reclaim(ra->pops, &ra->rem);
+    return NULL;
+}
+
+typedef struct {
+    atomic_uint close_calls;
+    atomic_uint reused_close_calls;
+    int         orig_fd;
+    int         reused_fd;
+    uint64_t    reused_dev;
+    uint64_t    reused_ino;
+    bool        reuse_on_first_close;
+    int         inject_err;
+} b3_reuse_fd_hook_ctx_t;
+
+static int b3_posix_close_dmabuf_hook(void *ctx, int fd)
+{
+    b3_reuse_fd_hook_ctx_t *rc = (b3_reuse_fd_hook_ctx_t *)ctx;
+    unsigned n = atomic_fetch_add(&rc->close_calls, 1u);
+    if (n > 0u && fd == rc->reused_fd)
+        atomic_fetch_add(&rc->reused_close_calls, 1u);
+    if (n == 0u && rc->reuse_on_first_close) {
+        int nfd;
+        struct stat st;
+        rc->orig_fd = fd;
+        /* Mirror Linux close(2): kernel releases the fd slot even before returning EIO. */
+        (void)close(fd);
+        nfd = open("/dev/null", O_RDONLY | O_CLOEXEC);
+        if (nfd >= 0 && nfd != fd) {
+            int dfd = dup2(nfd, fd);
+            (void)close(nfd);
+            nfd = dfd;
+        }
+        rc->reused_fd = nfd;
+        memset(&st, 0, sizeof(st));
+        if (nfd >= 0 && fstat(nfd, &st) == 0) {
+            rc->reused_dev = (uint64_t)st.st_dev;
+            rc->reused_ino = (uint64_t)st.st_ino;
+        }
+        return rc->inject_err;
+    }
+    errno = 0;
+    return (close(fd) == 0) ? 0 : ((errno > 0) ? -errno : -EIO);
+}
+
+typedef struct {
+    xring_vdsp_dev_ops_t  inner;
+    xring_vdsp_mock_xvp_dev_t *mock;
+    int                   heap_close_err;
+    int                   dmabuf_close_err;
+    int                   queue_close_err;
+    bool                  arm_realloc_fail_on_ioctl;
+    b2_interleave_ctx_t  *realloc_ctx;
+    uint32_t              heap_close_calls;
+    uint32_t              dmabuf_close_calls;
+    uint32_t              queue_close_calls;
+} b3_custom_fault_ctx_t;
+
+static int b3_custom_open(void *ctx, const char *path, xring_vdsp_dev_node_info_t *opt_info)
+{
+    b3_custom_fault_ctx_t *c = (b3_custom_fault_ctx_t *)ctx;
+    return c->inner.open_chr_fn(c->inner.user_ctx, path, opt_info);
+}
+
+static int b3_custom_close(void *ctx, int fd)
+{
+    b3_custom_fault_ctx_t *c = (b3_custom_fault_ctx_t *)ctx;
+    if (fd >= 900 && fd < 964) {
+        c->heap_close_calls++;
+        if (c->heap_close_err != 0) {
+            /* Release mock heap slot like Linux close(2) while reporting close error. */
+            (void)c->inner.close_fn(c->inner.user_ctx, fd);
+            return c->heap_close_err;
+        }
+    } else if (fd >= 1000 && fd < 1064) {
+        c->dmabuf_close_calls++;
+        if (c->dmabuf_close_err != 0)
+            return c->dmabuf_close_err;
+    } else if (fd >= 700 && fd < 764) {
+        c->queue_close_calls++;
+        if (c->queue_close_err != 0)
+            return c->queue_close_err;
+    }
+    return c->inner.close_fn(c->inner.user_ctx, fd);
+}
+
+static int b3_custom_ioctl(void *ctx, int fd, uint32_t req, void *arg)
+{
+    b3_custom_fault_ctx_t *c = (b3_custom_fault_ctx_t *)ctx;
+    if (c->arm_realloc_fail_on_ioctl && c->realloc_ctx && req == XRING_VDSP_IOC_ENQUEUE) {
+        atomic_store(&c->realloc_ctx->fail_realloc, true);
+        c->arm_realloc_fail_on_ioctl = false;
+    }
+    return c->inner.ioctl_fn(c->inner.user_ctx, fd, req, arg);
+}
+
+static int b3_custom_mmap(void *ctx, int fd, size_t len, void **out_addr)
+{
+    b3_custom_fault_ctx_t *c = (b3_custom_fault_ctx_t *)ctx;
+    return c->inner.mmap_fn(c->inner.user_ctx, fd, len, out_addr);
+}
+
+static int b3_custom_munmap(void *ctx, void *addr, size_t len)
+{
+    b3_custom_fault_ctx_t *c = (b3_custom_fault_ctx_t *)ctx;
+    return c->inner.munmap_fn(c->inner.user_ctx, addr, len);
+}
+
+static void test_p1_04_05_06_lifecycle_rollback_and_pil_precheck(const char *tmp_dir)
+{
+    xring_vdsp_mock_xvp_dev_t mock;
+    xring_vdsp_dev_ops_t mops;
+    uint8_t elf[0x500];
+    uint8_t in_buf[64];
+    uint8_t out_buf[64];
+    size_t i;
+
+    for (i = 0u; i < sizeof(in_buf); ++i)
+        in_buf[i] = (uint8_t)((i * 19u + 7u) & 0xFFu);
+    CHECK(build_synth_xtlib_4phdr_elf32(elf, sizeof(elf), 7u, false, false, false, false, 0x03000060u) ==
+              sizeof(elf),
+          "P1-04/05/06: build valid 4-PHDR synthetic Xtensa ELF");
+
+    CHECK(xring_vdsp_mock_dev_init(&mock) == 0, "P1-04/05/06: mock init");
+    xring_vdsp_mock_dev_ops(&mock, &mops);
+
+    /* ---- P1-04: Multi-queue deferred reclamation + PIL buffer/slot lifecycle sync ---- */
+    {
+        xring_vdsp_pil_run_req_t preq;
+        xring_vdsp_pil_run_report_t prep;
+        xring_vdsp_submit_req_t sreq;
+        xring_vdsp_submit_report_t srep;
+        int qfd_keep;
+
+        memset(&preq, 0, sizeof(preq));
+        preq.ops = &mops;
+        preq.elf_data = elf;
+        preq.elf_len = sizeof(elf);
+        preq.entry_name = "open_pil_smoke";
+        preq.in_data = in_buf;
+        preq.in_len = sizeof(in_buf);
+        preq.out_data = out_buf;
+        preq.out_cap = sizeof(out_buf);
+
+        /* 4a. Single-queue skip_unload defers pil_map cleanly to queue_release (0 PIL-unmap violations). */
+        preq.skip_unload = true;
+        CHECK(xring_vdsp_pil_run(&preq, &prep) == 0 && prep.run_ok &&
+              prep.register_ok && !prep.unload_attempted && !prep.unload_ok &&
+              prep.unmap_deferred_to_release && !prep.deferred_release_pending &&
+              prep.map_count == 3u && prep.unmap_count == 2u &&
+              mock.kernel_release_unmaps >= 1u && mock.kernel_release_unloaded_pils >= 1u &&
+              mock_is_zero_leak(&mock),
+              "P1-04: single-queue skip_unload defers pil_map to queue_release with zero violations");
+        preq.skip_unload = false;
+
+        /* 4b. Single-queue 0x51 unload failure defers pil_map cleanly to queue_release. */
+        mock.inject_pil_unload_status = 7u;
+        CHECK(xring_vdsp_pil_run(&preq, &prep) == -EIO && !prep.run_ok &&
+              prep.register_ok && prep.unload_attempted && !prep.unload_ok &&
+              strcmp(prep.stage, "unload_status") == 0 &&
+              prep.unmap_deferred_to_release && !prep.deferred_release_pending &&
+              prep.map_count == 3u && prep.unmap_count == 2u &&
+              mock_is_zero_leak(&mock),
+              "P1-04: single-queue 0x51 unload failure defers pil_map cleanly without unmapping live PIL");
+        mock.inject_pil_unload_status = 0u;
+
+        /*
+         * 4c. Combined dual-queue + unload failure + CANCEL -EBUSY + last descriptor close:
+         *     Hold qfd_keep open across three failing operations (unload status fail, unload
+         *     timeout/CANCEL -EBUSY, and generic submit timeout/CANCEL -EBUSY); verify all
+         *     deferred records and PIL buffers stay live & tracked until qfd_keep closes last.
+         */
+        qfd_keep = mops.open_chr_fn(mops.user_ctx, XRING_VDSP_XVP_QUEUE_DEV_PATH, NULL);
+        CHECK(qfd_keep >= 0 && mock.open_queue_fds == 1,
+              "P1-04: open secondary queue fd qfd_keep");
+
+        /* Op 1: PIL 0x51 unload fails while qfd_keep is open -> pil_map retained in coordinator. */
+        mock.inject_pil_unload_status = 5u;
+        CHECK(xring_vdsp_pil_run(&preq, &prep) == -EIO &&
+              prep.register_ok && !prep.unload_ok &&
+              prep.unmap_deferred_to_release && prep.deferred_release_pending &&
+              prep.deferred_pending_count == 1u &&
+              prep.map_count == 3u && prep.unmap_count == 2u &&
+              mock.open_queue_fds == 1 && mock.loaded_pil_slots == 1 &&
+              mock.mapped_dmabufs == 1 && mock.open_dmabuf_fds == 1 &&
+              mock.close_while_mapped_violations == 0u &&
+              mock.unmap_while_pil_loaded_violations == 0u &&
+              xring_vdsp_deferred_reclaim_count(&mops) == 1u,
+              "P1-04: dual-queue unload failure retains pil_map deferred record until last fd closes");
+        mock.inject_pil_unload_status = 0u;
+
+        /* Op 2: PIL 0x51 unload hangs -> timeout + CANCEL -EBUSY while qfd_keep is open -> 3 buffers retained. */
+        mock.inject_pil_unload_timeout = true;
+        CHECK(xring_vdsp_pil_run(&preq, &prep) == -ETIMEDOUT &&
+              prep.register_ok && prep.unload_attempted && !prep.unload_ok &&
+              prep.timed_out && prep.cancel_busy &&
+              prep.unmap_deferred_to_release && prep.deferred_release_pending &&
+              prep.deferred_pending_count == 3u &&
+              prep.map_count == 3u && prep.unmap_count == 0u &&
+              mock.open_queue_fds == 1 && mock.loaded_pil_slots == 2 &&
+              mock.mapped_dmabufs == 4 && mock.open_dmabuf_fds == 4 &&
+              mock.active_tasks == 1 &&
+              mock.close_while_mapped_violations == 0u &&
+              mock.unmap_while_pil_loaded_violations == 0u &&
+              xring_vdsp_deferred_reclaim_count(&mops) == 4u,
+              "P1-04: dual-queue unload timeout + CANCEL -EBUSY retains all 3 buffers without premature close");
+        mock.inject_pil_unload_timeout = false;
+
+        /* Op 3: Generic submit timeout + CANCEL -EBUSY while qfd_keep is open -> 2 more buffers retained. */
+        memset(&sreq, 0, sizeof(sreq));
+        sreq.ops = &mops;
+        sreq.in_data = in_buf;
+        sreq.in_len = sizeof(in_buf);
+        sreq.out_data = out_buf;
+        sreq.out_cap = sizeof(out_buf);
+        mock.inject_timeout = true;
+        mock.inject_cancel_busy = true;
+        CHECK(xring_vdsp_submit_and_wait(&sreq, &srep) == -ETIMEDOUT &&
+              srep.timed_out && srep.cancel_busy &&
+              srep.unmap_deferred_to_release && srep.deferred_release_pending &&
+              srep.deferred_pending_count == 2u &&
+              mock.open_queue_fds == 1 && mock.mapped_dmabufs == 6 &&
+              mock.open_dmabuf_fds == 6 && mock.active_tasks == 2 &&
+              mock.close_while_mapped_violations == 0u &&
+              mock.unmap_while_pil_loaded_violations == 0u &&
+              xring_vdsp_deferred_reclaim_count(&mops) == 6u,
+              "P1-04: dual-queue submit timeout + CANCEL -EBUSY accumulates deferred records cleanly");
+        mock.inject_cancel_busy = false;
+        mock.inject_timeout = false;
+
+        /* Final step: closing LAST queue fd qfd_keep confirms queue_release and reclaims all 6 records. */
+        {
+            uint64_t comp_before = mock.deferred_reclaim_completed;
+            uint64_t rel_unmaps_before = mock.kernel_release_unmaps;
+            uint64_t rel_pils_before = mock.kernel_release_unloaded_pils;
+            uint64_t rel_tasks_before = mock.kernel_release_cleared_tasks;
+
+            CHECK(mops.close_fn(mops.user_ctx, qfd_keep) == 0 &&
+                  mock.deferred_reclaim_completed == comp_before + 6u &&
+                  mock.kernel_release_unmaps == rel_unmaps_before + 6u &&
+                  mock.kernel_release_unloaded_pils == rel_pils_before + 2u &&
+                  mock.kernel_release_cleared_tasks == rel_tasks_before + 2u &&
+                  xring_vdsp_deferred_reclaim_count(&mops) == 0u &&
+                  mock_is_zero_leak(&mock),
+                  "P1-04: closing last queue fd confirms queue_release and drains all 6 deferred records with zero leak");
+        }
+
+        /*
+         * B1 (P1-04): Dual-queue 0x31 register late-success (inject_timeout + inject_cancel_busy +
+         * inject_cancel_busy_drain_ok) and uncertain registration MUST NEVER unmap pil_map while PIL
+         * may still be live (unmap_while_pil_loaded_violations == 0).
+         */
+        {
+            xring_vdsp_pil_run_req_t b1req;
+            xring_vdsp_pil_run_report_t b1rep;
+            uint64_t rel_unmaps_before, rel_pils_before;
+
+            /* B1a: Dual-queue late-success with skip_unload=true defers pil_map until qfd_keep closes. */
+            qfd_keep = mops.open_chr_fn(mops.user_ctx, XRING_VDSP_XVP_QUEUE_DEV_PATH, NULL);
+            CHECK(qfd_keep >= 0 && mock.open_queue_fds == 1, "B1a: open secondary queue fd");
+            memset(&b1req, 0, sizeof(b1req));
+            b1req.ops = &mops;
+            b1req.elf_data = elf;
+            b1req.elf_len = sizeof(elf);
+            b1req.entry_name = "open_pil_smoke";
+            b1req.skip_handshake = true;
+            b1req.skip_unload = true;
+
+            mock.inject_timeout = true;
+            mock.inject_cancel_busy = true;
+            mock.inject_cancel_busy_drain_ok = true;
+            CHECK(xring_vdsp_pil_run(&b1req, &b1rep) == -ETIMEDOUT &&
+                  !b1rep.run_ok && strcmp(b1rep.stage, "register_timeout") == 0 &&
+                  b1rep.timed_out && b1rep.drain_completed &&
+                  b1rep.register_ok && b1rep.assigned_func_id >= XRING_VDSP_PIL_CUSTOM_ID_BASE &&
+                  !b1rep.unload_attempted && !b1rep.unload_ok &&
+                  b1rep.unmap_deferred_to_release && b1rep.deferred_release_pending &&
+                  b1rep.deferred_pending_count == 1u && b1rep.unmap_count == 0u &&
+                  mock.loaded_pil_slots == 1 && mock.mapped_dmabufs == 1 &&
+                  mock.open_dmabuf_fds == 1 && mock.unmap_while_pil_loaded_violations == 0u &&
+                  xring_vdsp_deferred_reclaim_count(&mops) == 1u,
+                  "B1a: dual-queue 0x31 late-success (skip_unload) defers pil_map with 0 PIL-unmap violations");
+            mock.inject_timeout = false;
+            mock.inject_cancel_busy = false;
+            mock.inject_cancel_busy_drain_ok = false;
+
+            rel_unmaps_before = mock.kernel_release_unmaps;
+            rel_pils_before = mock.kernel_release_unloaded_pils;
+            CHECK(mops.close_fn(mops.user_ctx, qfd_keep) == 0 &&
+                  mock.kernel_release_unmaps == rel_unmaps_before + 1u &&
+                  mock.kernel_release_unloaded_pils == rel_pils_before + 1u &&
+                  mock.unmap_while_pil_loaded_violations == 0u &&
+                  xring_vdsp_deferred_reclaim_count(&mops) == 0u &&
+                  mock_is_zero_leak(&mock),
+                  "B1a: closing last queue fd reclaims late-registered PIL and pil_map with zero leak");
+
+            /* B1b: Dual-queue late-success with skip_unload=false while timeout remains active on 0x51. */
+            qfd_keep = mops.open_chr_fn(mops.user_ctx, XRING_VDSP_XVP_QUEUE_DEV_PATH, NULL);
+            CHECK(qfd_keep >= 0 && mock.open_queue_fds == 1, "B1b: open secondary queue fd");
+            b1req.skip_unload = false;
+            mock.inject_timeout = true;
+            mock.inject_cancel_busy = true;
+            mock.inject_cancel_busy_drain_ok = true;
+            CHECK(xring_vdsp_pil_run(&b1req, &b1rep) == -ETIMEDOUT &&
+                  !b1rep.run_ok && strcmp(b1rep.stage, "register_timeout") == 0 &&
+                  b1rep.drain_completed && b1rep.register_ok &&
+                  b1rep.unload_attempted && !b1rep.unload_ok &&
+                  b1rep.unmap_deferred_to_release && b1rep.deferred_release_pending &&
+                  mock.unmap_while_pil_loaded_violations == 0u &&
+                  xring_vdsp_deferred_reclaim_count(&mops) == 1u,
+                  "B1b: dual-queue 0x31 late-success attempts 0x51 and defers pil_map when unload unconfirmed");
+            mock.inject_timeout = false;
+            mock.inject_cancel_busy = false;
+            mock.inject_cancel_busy_drain_ok = false;
+            CHECK(mops.close_fn(mops.user_ctx, qfd_keep) == 0 &&
+                  mock.unmap_while_pil_loaded_violations == 0u &&
+                  mock_is_zero_leak(&mock),
+                  "B1b: closing last queue fd drains deferred pil_map cleanly");
+
+            /* B1c: Dual-queue 0x31 late-success where subsequent 0x51 unload confirms cleanly -> safe unmap. */
+            {
+                b1_oneshot_ctx_t b1c;
+                xring_vdsp_dev_ops_t b1ops;
+                qfd_keep = mops.open_chr_fn(mops.user_ctx, XRING_VDSP_XVP_QUEUE_DEV_PATH, NULL);
+                CHECK(qfd_keep >= 0 && mock.open_queue_fds == 1, "B1c: open secondary queue fd");
+                memset(&b1c, 0, sizeof(b1c));
+                b1c.mock = &mock;
+                b1c.inner = mops;
+                b1c.clear_timeout_after_0x31_drain = true;
+                memset(&b1ops, 0, sizeof(b1ops));
+                b1ops.user_ctx = &b1c;
+                b1ops.open_chr_fn = b1_oneshot_open;
+                b1ops.close_fn = b1_oneshot_close;
+                b1ops.ioctl_fn = b1_oneshot_ioctl;
+                b1ops.mmap_fn = b1_oneshot_mmap;
+                b1ops.munmap_fn = b1_oneshot_munmap;
+                b1req.ops = &b1ops;
+                b1req.skip_unload = false;
+                mock.inject_timeout = true;
+                mock.inject_cancel_busy = true;
+                mock.inject_cancel_busy_drain_ok = true;
+                CHECK(xring_vdsp_pil_run(&b1req, &b1rep) == -ETIMEDOUT &&
+                      !b1rep.run_ok && strcmp(b1rep.stage, "register_timeout") == 0 &&
+                      b1rep.drain_completed && b1rep.register_ok &&
+                      b1rep.unload_attempted && b1rep.unload_ok && b1rep.unload_rc == 0 &&
+                      b1rep.unmap_count == 1u && !b1rep.deferred_release_pending &&
+                      mock.loaded_pil_slots == 0 && mock.mapped_dmabufs == 0 &&
+                      mock.open_dmabuf_fds == 0 && mock.unmap_while_pil_loaded_violations == 0u,
+                      "B1c: dual-queue 0x31 late-success unmaps pil_map only AFTER confirmed 0x51 unload");
+                mock.inject_timeout = false;
+                mock.inject_cancel_busy = false;
+                mock.inject_cancel_busy_drain_ok = false;
+                b1req.ops = &mops;
+                CHECK(mops.close_fn(mops.user_ctx, qfd_keep) == 0 && mock_is_zero_leak(&mock),
+                      "B1c: closing qfd_keep leaves zero leak");
+            }
+
+            /* B1d: Dual-queue uncertain 0x31 outcome (WAIT -ENOENT after ENQUEUE) conservatively defers pil_map. */
+            qfd_keep = mops.open_chr_fn(mops.user_ctx, XRING_VDSP_XVP_QUEUE_DEV_PATH, NULL);
+            CHECK(qfd_keep >= 0 && mock.open_queue_fds == 1, "B1d: open secondary queue fd");
+            b1req.skip_unload = false;
+            mock.inject_wait_err = -ENOENT;
+            CHECK(xring_vdsp_pil_run(&b1req, &b1rep) == -ENOENT &&
+                  !b1rep.run_ok && !b1rep.register_ok &&
+                  b1rep.unmap_deferred_to_release && b1rep.deferred_release_pending &&
+                  b1rep.deferred_pending_count == 1u && b1rep.unmap_count == 0u &&
+                  mock.mapped_dmabufs == 1 && mock.unmap_while_pil_loaded_violations == 0u &&
+                  xring_vdsp_deferred_reclaim_count(&mops) == 1u,
+                  "B1d: dual-queue uncertain 0x31 (WAIT -ENOENT) conservatively defers pil_map");
+            mock.inject_wait_err = 0;
+            CHECK(mops.close_fn(mops.user_ctx, qfd_keep) == 0 &&
+                  mock.unmap_while_pil_loaded_violations == 0u &&
+                  mock_is_zero_leak(&mock),
+                  "B1d: closing last queue fd reclaims uncertain 0x31 pil_map cleanly");
+
+            /*
+             * B1e (baseline.2): ENQUEUE returns rc == 0 (task actually enqueued and 0x31 PIL
+             * registered in firmware) yet replies bogus msg_id == 0 -> MUST mark enqueued &
+             * defer pil_map conservatively with unmap_while_pil_loaded_violations == 0.
+             */
+            {
+                uint64_t tasks_before;
+                qfd_keep = mops.open_chr_fn(mops.user_ctx, XRING_VDSP_XVP_QUEUE_DEV_PATH, NULL);
+                CHECK(qfd_keep >= 0 && mock.open_queue_fds == 1, "B1e-1: open secondary queue fd");
+                b1req.ops = &mops;
+                b1req.skip_handshake = true;
+                b1req.skip_exec = false;
+                b1req.skip_unload = false;
+                mock.inject_zero_msg_id_enqueued = true;
+                CHECK(xring_vdsp_pil_run(&b1req, &b1rep) == -EPROTO &&
+                      !b1rep.run_ok && strcmp(b1rep.stage, "register_enqueue") == 0 &&
+                      b1rep.register_msg_id == 0u && !b1rep.register_ok && !b1rep.unload_attempted &&
+                      b1rep.unmap_deferred_to_release && b1rep.deferred_release_pending &&
+                      b1rep.deferred_pending_count == 1u && b1rep.unmap_count == 0u &&
+                      mock.active_tasks == 1 && mock.loaded_pil_slots == 1 &&
+                      mock.mapped_dmabufs == 1 && mock.open_dmabuf_fds == 1 &&
+                      mock.unmap_while_pil_loaded_violations == 0u &&
+                      xring_vdsp_deferred_reclaim_count(&mops) == 1u,
+                      "B1e-1: dual-queue 0x31 ENQUEUE rc==0 msg_id==0 conservatively defers pil_map with 0 PIL-unmap violations");
+                mock.inject_zero_msg_id_enqueued = false;
+
+                rel_unmaps_before = mock.kernel_release_unmaps;
+                rel_pils_before = mock.kernel_release_unloaded_pils;
+                tasks_before = mock.kernel_release_cleared_tasks;
+                CHECK(mops.close_fn(mops.user_ctx, qfd_keep) == 0 &&
+                      mock.kernel_release_unmaps == rel_unmaps_before + 1u &&
+                      mock.kernel_release_unloaded_pils == rel_pils_before + 1u &&
+                      mock.kernel_release_cleared_tasks == tasks_before + 1u &&
+                      mock.unmap_while_pil_loaded_violations == 0u &&
+                      xring_vdsp_deferred_reclaim_count(&mops) == 0u &&
+                      mock_is_zero_leak(&mock),
+                      "B1e-1: closing last queue fd reclaims enqueued msg_id==0 PIL and pil_map with zero leak");
+
+                /* B1e-2: Single-queue 0x31 ENQUEUE rc==0 msg_id==0 defers to queue_release with 0 violations. */
+                mock.inject_zero_msg_id_enqueued = true;
+                CHECK(xring_vdsp_pil_run(&b1req, &b1rep) == -EPROTO &&
+                      !b1rep.run_ok && strcmp(b1rep.stage, "register_enqueue") == 0 &&
+                      b1rep.unmap_deferred_to_release && !b1rep.deferred_release_pending &&
+                      b1rep.unmap_count == 0u &&
+                      mock.unmap_while_pil_loaded_violations == 0u &&
+                      mock_is_zero_leak(&mock),
+                      "B1e-2: single-queue 0x31 ENQUEUE rc==0 msg_id==0 defers cleanly to queue_release");
+                mock.inject_zero_msg_id_enqueued = false;
+
+                /* B1e-3: Single-queue 0x41 exec ENQUEUE rc==0 msg_id==0 defers all 3 maps and skips 0x51 unload. */
+                {
+                    b1_oneshot_ctx_t b1e;
+                    xring_vdsp_dev_ops_t b1ops;
+                    xring_vdsp_pil_run_req_t b1exec = preq;
+
+                    memset(&b1e, 0, sizeof(b1e));
+                    b1e.mock = &mock;
+                    b1e.inner = mops;
+                    b1e.arm_zero_msg_id_after_0x31_wait = true;
+                    memset(&b1ops, 0, sizeof(b1ops));
+                    b1ops.user_ctx = &b1e;
+                    b1ops.open_chr_fn = b1_oneshot_open;
+                    b1ops.close_fn = b1_oneshot_close;
+                    b1ops.ioctl_fn = b1_oneshot_ioctl;
+                    b1ops.mmap_fn = b1_oneshot_mmap;
+                    b1ops.munmap_fn = b1_oneshot_munmap;
+                    b1exec.ops = &b1ops;
+                    b1exec.skip_handshake = true;
+                    b1exec.skip_unload = false;
+                    rel_unmaps_before = mock.kernel_release_unmaps;
+                    rel_pils_before = mock.kernel_release_unloaded_pils;
+                    tasks_before = mock.kernel_release_cleared_tasks;
+                    CHECK(xring_vdsp_pil_run(&b1exec, &b1rep) == -EPROTO &&
+                          !b1rep.run_ok && strcmp(b1rep.stage, "exec_enqueue") == 0 &&
+                          b1rep.register_ok && !b1rep.unload_attempted &&
+                          b1rep.unmap_deferred_to_release && !b1rep.deferred_release_pending &&
+                          b1rep.unmap_count == 0u &&
+                          mock.kernel_release_unmaps == rel_unmaps_before + 3u &&
+                          mock.kernel_release_unloaded_pils == rel_pils_before + 1u &&
+                          mock.kernel_release_cleared_tasks == tasks_before + 1u &&
+                          mock.unmap_while_pil_loaded_violations == 0u &&
+                          mock_is_zero_leak(&mock),
+                          "B1e-3: 0x41 ENQUEUE rc==0 msg_id==0 skips 0x51 unload and defers all 3 maps to queue_release with 0 violations");
+                    mock.inject_zero_msg_id_enqueued = false;
+                }
+            }
+        }
+
+        /*
+         * B2 (P1-04): POSIX multi-queue coordinator capacity boundary (-ENOSPC rollback with 0 fd leak),
+         * dynamic growth past 64 open queues and past 64 deferred records, and 8-thread concurrent close.
+         */
+        {
+            xring_vdsp_dev_ops_t pops, hops;
+            xring_vdsp_posix_qcoord_stats_t pstats;
+            int cap_fds[4];
+            int fdb_cap;
+            size_t k;
+
+            xring_vdsp_posix_dev_ops(&pops);
+            CHECK(xring_vdsp_posix_qcoord_set_open_limit(4u) == 0, "B2a: set POSIX open-queue limit to 4");
+            for (k = 0u; k < 4u; ++k) {
+                cap_fds[k] = pops.open_chr_fn(NULL, "/dev/null", NULL);
+                CHECK(cap_fds[k] >= 0, "B2a: open POSIX queue fd within limit");
+            }
+            xring_vdsp_posix_qcoord_get_stats(&pstats);
+            CHECK(pstats.open_queue_count == 4u && pstats.open_queue_max_limit == 4u,
+                  "B2a: stats reflect 4 tracked POSIX queues");
+            CHECK(xring_vdsp_posix_qcoord_set_open_limit(3u) == -EBUSY,
+                  "B2a: shrinking limit below active open_queue_count refused with -EBUSY");
+            fdb_cap = count_open_fds();
+            CHECK(pops.open_chr_fn(NULL, "/dev/null", NULL) == -ENOSPC &&
+                  count_open_fds() == fdb_cap,
+                  "B2a: 5th open at limit fails with -ENOSPC and rolls back fd immediately (0 leak)");
+            xring_vdsp_posix_qcoord_get_stats(&pstats);
+            CHECK(pstats.open_queue_count == 4u, "B2a: no untracked queue fd added after -ENOSPC");
+            for (k = 0u; k < 4u; ++k)
+                CHECK(pops.close_fn(NULL, cap_fds[k]) == 0, "B2a: close tracked POSIX queue fd");
+            xring_vdsp_posix_qcoord_get_stats(&pstats);
+            CHECK(pstats.open_queue_count == 0u && pstats.open_queue_capacity == 0u,
+                  "B2a: open queue table shrinks cleanly when empty");
+            CHECK(xring_vdsp_posix_qcoord_set_open_limit(0u) == 0, "B2a: restore default open-queue ceiling");
+
+            /* B2b: 80 (>64) concurrent POSIX queues + 70 (>64) deferred records + 8-thread close. */
+            {
+                hybrid_posix_ctx_t hctx;
+                int qfds[80];
+                pthread_t ths[8];
+                b2_close_worker_t workers[8];
+                int fdb_b2 = count_open_fds();
+                size_t qi;
+
+                mkdir(tmp_dir, 0755);
+                memset(&hctx, 0, sizeof(hctx));
+                CHECK(pthread_mutex_init(&hctx.lock, NULL) == 0, "B2b: init hybrid mutex");
+                hctx.tmp_dir = tmp_dir;
+                hctx.inject_timeout = true;
+                hctx.inject_cancel_busy = true;
+
+                hops = pops;
+                hops.user_ctx = &hctx;
+                hops.ioctl_fn = hybrid_posix_ioctl;
+                hops.munmap_fn = hybrid_posix_munmap;
+
+                for (qi = 0u; qi < 80u; ++qi) {
+                    qfds[qi] = pops.open_chr_fn(NULL, "/dev/null", NULL);
+                    CHECK(qfds[qi] >= 0, "B2b: open >64 POSIX queue fd");
+                }
+                xring_vdsp_posix_qcoord_get_stats(&pstats);
+                CHECK(pstats.open_queue_count == 80u && pstats.open_queue_capacity >= 80u,
+                      "B2b: POSIX open-queue coordinator dynamically grew past 64 slots to 80");
+
+                memset(&sreq, 0, sizeof(sreq));
+                sreq.dev_path = "/dev/null";
+                sreq.heap_path = "/dev/null";
+                sreq.ops = &hops;
+                sreq.allow_open_diag_on_posix = true;
+                sreq.in_data = in_buf;
+                sreq.in_len = sizeof(in_buf);
+                sreq.out_data = out_buf;
+                sreq.out_cap = sizeof(out_buf);
+                for (qi = 0u; qi < 35u; ++qi) {
+                    int hrc = xring_vdsp_submit_and_wait(&sreq, &srep);
+                    CHECK(hrc == -ETIMEDOUT && srep.deferred_release_pending &&
+                          srep.deferred_pending_count == 2u && srep.cleanup_error_code == 0,
+                          "B2b: >64 POSIX deferred stash succeeds with 0 -ENOSPC drops");
+                }
+                xring_vdsp_posix_qcoord_get_stats(&pstats);
+                CHECK(pstats.deferred_count == 70u && pstats.deferred_capacity >= 70u &&
+                      xring_vdsp_deferred_reclaim_count(&pops) == 70u,
+                      "B2b: POSIX deferred table dynamically grew past 64 slots to 70 records");
+
+                /* Concurrently close first 79 queue fds from 8 threads while qfds[79] stays open. */
+                for (qi = 0u; qi < 8u; ++qi) {
+                    workers[qi].pops = &pops;
+                    workers[qi].fds = qfds;
+                    workers[qi].start = qi * 10u;
+                    workers[qi].end = (qi == 7u) ? 79u : ((qi + 1u) * 10u);
+                    workers[qi].first_err = 0;
+                    CHECK(pthread_create(&ths[qi], NULL, b2_concurrent_close_thread, &workers[qi]) == 0,
+                          "B2b: spawn concurrent close worker");
+                }
+                for (qi = 0u; qi < 8u; ++qi) {
+                    CHECK(pthread_join(ths[qi], NULL) == 0 && workers[qi].first_err == 0,
+                          "B2b: concurrent close worker exited cleanly");
+                }
+                xring_vdsp_posix_qcoord_get_stats(&pstats);
+                CHECK(pstats.open_queue_count == 1u && pstats.deferred_count == 70u &&
+                      xring_vdsp_deferred_reclaim_count(&pops) == 70u,
+                      "B2b: all 70 deferred records remain intact while 80th queue fd is still open");
+
+                /* Closing the 80th (last) queue fd drains all 70 real Linux mmap/fd records cleanly. */
+                CHECK(pops.close_fn(NULL, qfds[79]) == 0, "B2b: close 80th (last) POSIX queue fd");
+                xring_vdsp_posix_qcoord_get_stats(&pstats);
+                CHECK(pstats.open_queue_count == 0u && pstats.deferred_count == 0u &&
+                      pstats.open_queue_capacity == 0u && pstats.deferred_capacity == 0u &&
+                      xring_vdsp_deferred_reclaim_count(&pops) == 0u &&
+                      count_open_fds() == fdb_b2,
+                      "B2b: last queue fd close drains all 70 real POSIX deferred records with fd_delta==0");
+
+                /* B3e-1: POSIX munmap failure + VDSP UNMAP ok -> stashed in g_posix_deferred -> retry drains to fd_delta==0. */
+                hctx.inject_timeout = false;
+                hctx.inject_cancel_busy = false;
+                hctx.inject_munmap_err = -EIO;
+                {
+                    uint32_t prem = 0u;
+                    CHECK(xring_vdsp_submit_and_wait(&sreq, &srep) == -EIO &&
+                          srep.cleanup_error_code == -EIO &&
+                          srep.deferred_release_pending && srep.deferred_pending_count == 2u &&
+                          xring_vdsp_deferred_reclaim_count(&pops) == 2u,
+                          "B3e-1: POSIX munmap failure + UNMAP ok preserves CPU mapping & dmabuf records");
+                    hctx.inject_munmap_err = 0;
+                    CHECK(xring_vdsp_retry_deferred_reclaim(&pops, &prem) == 0 && prem == 0u &&
+                          xring_vdsp_deferred_reclaim_count(&pops) == 0u &&
+                          count_open_fds() == fdb_b2,
+                          "B3e-1: POSIX retry_deferred_reclaim unmaps and closes both real dmabuf fds (fd_delta==0)");
+                }
+
+                /* B3e-2: POSIX close(xvp_fd) failure preserves both queue close-pending & map records -> retry cleans to fd_delta==0. */
+                hctx.inject_timeout = true;
+                hctx.inject_cancel_busy = true;
+                hctx.inject_close_fd_on_wait = true;
+                {
+                    uint32_t prem = 0u;
+                    CHECK(xring_vdsp_submit_and_wait(&sreq, &srep) == -ETIMEDOUT &&
+                          srep.error_code == -ETIMEDOUT && strcmp(srep.stage, "wait_timeout") == 0 &&
+                          srep.cleanup_error_code == -EBADF && strcmp(srep.cleanup_stage, "close") == 0 &&
+                          srep.deferred_release_pending && srep.deferred_pending_count == 2u,
+                          "B3e-2: POSIX close(xvp_fd) failure preserves primary error, cleanup error, and map records");
+                    xring_vdsp_posix_qcoord_get_stats(&pstats);
+                    CHECK(pstats.deferred_count == 2u && pstats.pending_close_queue_count == 1u &&
+                          xring_vdsp_deferred_reclaim_count(&pops) == 3u,
+                          "B3e-2: POSIX coordinator retains both pending close queue entry and 2 deferred map records");
+                    CHECK(xring_vdsp_retry_deferred_reclaim(&pops, &prem) == 0 && prem == 0u &&
+                          xring_vdsp_deferred_reclaim_count(&pops) == 0u &&
+                          count_open_fds() == fdb_b2,
+                          "B3e-2: POSIX retry_deferred_reclaim reconciles dead queue fd and drains all maps (fd_delta==0)");
+                }
+
+                /*
+                 * B2c (baseline.2): Multi-threaded interleaving during unlocked reclaim batch:
+                 *   1. Hold 4 surviving records (vdsp_mapped && cpu_mapped) while qfd_keep is open.
+                 *   2. Worker thread starts retry_deferred_reclaim, removes all 4 (len==0, reclaim_reserved==4),
+                 *      and pauses outside the mutex via on_posix_drain_unlocked_fn.
+                 *   3. Main thread triggers concurrent shrink attempts, submits 124 new records (forcing growth
+                 *      64 -> 128 without stealing the 4 reclaim_reserved slots), then injects 100% realloc failure.
+                 *   4. New submission at exact boundary (124 + 4 == 128) is rejected -ENOMEM without stealing.
+                 *   5. Worker thread resumes with realloc failing and re-inserts all 4 records infallibly (0 drops).
+                 *   6. Closing qfd_keep drains all 128 real Linux mmaps & fds to fd_delta == 0.
+                 */
+                {
+                    b2_interleave_ctx_t ic;
+                    xring_vdsp_coord_test_hooks_t hooks;
+                    b2_reclaim_thread_arg_t rarg;
+                    pthread_t rth;
+                    int qkeep_b2c, qtmp;
+                    size_t si;
+
+                    memset(&ic, 0, sizeof(ic));
+                    CHECK(pthread_mutex_init(&ic.lock, NULL) == 0 &&
+                          pthread_cond_init(&ic.cv, NULL) == 0,
+                          "B2c: init interleaving sync primitives");
+                    atomic_init(&ic.fail_realloc, false);
+                    atomic_init(&ic.realloc_fail_hits, 0u);
+                    ic.pause_once = true;
+
+                    qkeep_b2c = pops.open_chr_fn(NULL, "/dev/null", NULL);
+                    CHECK(qkeep_b2c >= 0, "B2c: open keeper POSIX queue fd");
+
+                    hctx.inject_timeout = true;
+                    hctx.inject_cancel_busy = true;
+                    hctx.inject_close_fd_on_wait = false;
+                    hctx.inject_munmap_err = -EIO;
+                    for (si = 0u; si < 2u; ++si) {
+                        int hrc = xring_vdsp_submit_and_wait(&sreq, &srep);
+                        CHECK(hrc == -ETIMEDOUT && srep.cleanup_error_code == -EIO &&
+                              srep.deferred_pending_count == 2u,
+                              "B2c: seed surviving vdsp_mapped+cpu_mapped deferred records");
+                    }
+                    hctx.inject_munmap_err = 0;
+                    xring_vdsp_posix_qcoord_get_stats(&pstats);
+                    CHECK(pstats.deferred_count == 4u && pstats.deferred_capacity == 64u &&
+                          pstats.deferred_reclaim_reserved == 0u,
+                          "B2c: initial state has 4 deferred records in 64-slot table");
+
+                    memset(&hooks, 0, sizeof(hooks));
+                    hooks.user_ctx = &ic;
+                    hooks.realloc_fn = b2_test_realloc_hook;
+                    hooks.on_posix_drain_unlocked_fn = b2_on_drain_unlocked_hook;
+                    xring_vdsp_coord_set_test_hooks(&hooks);
+
+                    memset(&rarg, 0, sizeof(rarg));
+                    rarg.pops = &pops;
+                    CHECK(pthread_create(&rth, NULL, b2_reclaim_worker, &rarg) == 0,
+                          "B2c: spawn reclaim worker thread");
+
+                    pthread_mutex_lock(&ic.lock);
+                    while (!ic.paused)
+                        pthread_cond_wait(&ic.cv, &ic.lock);
+                    pthread_mutex_unlock(&ic.lock);
+
+                    /* Verify batch removed all 4 entries while preserving reclaim_reserved == 4. */
+                    xring_vdsp_posix_qcoord_get_stats(&pstats);
+                    CHECK(ic.observed_batch_count == 4u &&
+                          pstats.deferred_count == 0u &&
+                          pstats.deferred_reclaim_reserved == 4u &&
+                          pstats.deferred_capacity == 64u,
+                          "B2c: unlocked reclaim batch reserves 4 non-stealable slots while len == 0");
+
+                    /* Concurrent shrink attempts while len == 0 MUST NOT shrink below reclaim_reserved. */
+                    qtmp = pops.open_chr_fn(NULL, "/dev/null", NULL);
+                    CHECK(qtmp >= 0 && pops.close_fn(NULL, qtmp) == 0,
+                          "B2c: concurrent queue close triggers shrink check");
+                    {
+                        xring_vdsp_submit_req_t bad_req = sreq;
+                        bad_req.dev_path = "/nonexistent_vdsp_b2c_shrink_probe";
+                        CHECK(xring_vdsp_submit_and_wait(&bad_req, &srep) == -ENOENT,
+                              "B2c: concurrent reserve+unreserve triggers shrink check");
+                    }
+                    xring_vdsp_posix_qcoord_get_stats(&pstats);
+                    CHECK(pstats.deferred_count == 0u &&
+                          pstats.deferred_reclaim_reserved == 4u &&
+                          pstats.deferred_capacity == 64u,
+                          "B2c: concurrent shrink never frees or shrinks table below reclaim_reserved");
+
+                    /* Fill 60 entries (60 + 4 == 64), then 2 more MUST grow 64 -> 128 without stealing. */
+                    for (si = 0u; si < 30u; ++si) {
+                        CHECK(xring_vdsp_submit_and_wait(&sreq, &srep) == -ETIMEDOUT &&
+                              srep.deferred_pending_count == 2u,
+                              "B2c: concurrent fill up to cap - reclaim_reserved");
+                    }
+                    xring_vdsp_posix_qcoord_get_stats(&pstats);
+                    CHECK(pstats.deferred_count == 60u &&
+                          pstats.deferred_reclaim_reserved == 4u &&
+                          pstats.deferred_capacity == 64u,
+                          "B2c: reached exact 60 + 4 == 64 boundary before growth");
+
+                    CHECK(xring_vdsp_submit_and_wait(&sreq, &srep) == -ETIMEDOUT &&
+                          srep.deferred_pending_count == 2u,
+                          "B2c: concurrent submission past cap - reclaim_reserved triggers growth");
+                    xring_vdsp_posix_qcoord_get_stats(&pstats);
+                    CHECK(pstats.deferred_count == 62u &&
+                          pstats.deferred_reclaim_reserved == 4u &&
+                          pstats.deferred_capacity == 128u,
+                          "B2c: table grew 64 -> 128 without encroaching on 4 reclaim_reserved slots");
+
+                    /* Fill remaining 62 slots to reach exact 124 + 4 == 128 boundary. */
+                    for (si = 0u; si < 31u; ++si) {
+                        CHECK(xring_vdsp_submit_and_wait(&sreq, &srep) == -ETIMEDOUT &&
+                              srep.deferred_pending_count == 2u,
+                              "B2c: concurrent fill to 124 + 4 == 128 boundary");
+                    }
+                    xring_vdsp_posix_qcoord_get_stats(&pstats);
+                    CHECK(pstats.deferred_count == 124u &&
+                          pstats.deferred_reclaim_reserved == 4u &&
+                          pstats.deferred_capacity == 128u,
+                          "B2c: exact 124 + 4 == 128 capacity boundary reached");
+
+                    /* Inject 100% realloc failure: new submission MUST fail -ENOMEM without stealing. */
+                    atomic_store(&ic.fail_realloc, true);
+                    CHECK(xring_vdsp_submit_and_wait(&sreq, &srep) == -ENOMEM &&
+                          strcmp(srep.stage, "reserve_coord") == 0 &&
+                          atomic_load(&ic.realloc_fail_hits) >= 1u,
+                          "B2c: realloc failure rejects new submission instead of stealing reclaim slots");
+
+                    /* Resume reclaim worker while realloc STILL fails 100%: all 4 records MUST re-insert cleanly. */
+                    {
+                        unsigned fail_hits_before = atomic_load(&ic.realloc_fail_hits);
+                        pthread_mutex_lock(&ic.lock);
+                        ic.resume = true;
+                        pthread_cond_broadcast(&ic.cv);
+                        pthread_mutex_unlock(&ic.lock);
+                        CHECK(pthread_join(rth, NULL) == 0 && rarg.rc == 0 && rarg.rem == 128u &&
+                              atomic_load(&ic.realloc_fail_hits) == fail_hits_before,
+                              "B2c: worker re-inserted all 4 records with ZERO realloc calls and ZERO record loss");
+                    }
+
+                    xring_vdsp_posix_qcoord_get_stats(&pstats);
+                    CHECK(pstats.deferred_count == 128u &&
+                          pstats.deferred_reclaim_reserved == 0u &&
+                          pstats.deferred_capacity == 128u,
+                          "B2c: all 128 records intact after interleaved reclaim");
+
+                    atomic_store(&ic.fail_realloc, false);
+                    xring_vdsp_coord_set_test_hooks(NULL);
+                    CHECK(pops.close_fn(NULL, qkeep_b2c) == 0,
+                          "B2c: close keeper POSIX queue fd to drain all 128 records");
+                    xring_vdsp_posix_qcoord_get_stats(&pstats);
+                    CHECK(pstats.open_queue_count == 0u && pstats.deferred_count == 0u &&
+                          pstats.deferred_reclaim_reserved == 0u && pstats.deferred_capacity == 0u &&
+                          count_open_fds() == fdb_b2,
+                          "B2c: all 128 real Linux resources fully reclaimed with fd_delta == 0");
+
+                    pthread_cond_destroy(&ic.cv);
+                    pthread_mutex_destroy(&ic.lock);
+                }
+
+                /*
+                 * B3f (baseline.2): POSIX close(dmabuf_fd) EIO reuse safety + (st_dev, st_ino) identity guard.
+                 */
+                {
+                    b3_reuse_fd_hook_ctx_t rctx;
+                    xring_vdsp_coord_test_hooks_t hooks;
+                    xring_vdsp_submit_req_t one_req = sreq;
+                    uint32_t prem = 0u;
+                    uint32_t err_cnt_before;
+                    struct stat st_null;
+                    struct stat st_check;
+
+                    /* B3f-1: close(dmabuf_fd) returns -EIO and fd number is immediately reused by /dev/null. */
+                    one_req.out_data = NULL;
+                    one_req.out_cap = 0u;
+                    hctx.inject_timeout = false;
+                    hctx.inject_cancel_busy = false;
+                    hctx.inject_close_fd_on_wait = false;
+                    hctx.inject_munmap_err = -EIO;
+                    CHECK(xring_vdsp_submit_and_wait(&one_req, &srep) == -EIO &&
+                          srep.deferred_release_pending && srep.deferred_pending_count == 1u &&
+                          xring_vdsp_deferred_reclaim_count(&pops) == 1u,
+                          "B3f-1: munmap failure retains unclosed dmabuf_fd with captured (st_dev, st_ino)");
+                    hctx.inject_munmap_err = 0;
+
+                    xring_vdsp_posix_qcoord_get_stats(&pstats);
+                    err_cnt_before = pstats.dmabuf_close_error_count;
+
+                    memset(&rctx, 0, sizeof(rctx));
+                    atomic_init(&rctx.close_calls, 0u);
+                    atomic_init(&rctx.reused_close_calls, 0u);
+                    rctx.orig_fd = -1;
+                    rctx.reused_fd = -1;
+                    rctx.reuse_on_first_close = true;
+                    rctx.inject_err = -EIO;
+
+                    memset(&hooks, 0, sizeof(hooks));
+                    hooks.user_ctx = &rctx;
+                    hooks.posix_close_dmabuf_fn = b3_posix_close_dmabuf_hook;
+                    xring_vdsp_coord_set_test_hooks(&hooks);
+
+                    CHECK(xring_vdsp_retry_deferred_reclaim(&pops, &prem) == -EIO && prem == 0u &&
+                          atomic_load(&rctx.close_calls) == 1u &&
+                          atomic_load(&rctx.reused_close_calls) == 0u &&
+                          rctx.reused_fd >= 0 && rctx.reused_fd == rctx.orig_fd,
+                          "B3f-1: close(dmabuf_fd) -EIO reported once and fd slot marked closed immediately");
+                    xring_vdsp_posix_qcoord_get_stats(&pstats);
+                    CHECK(pstats.deferred_count == 0u &&
+                          pstats.dmabuf_close_error_count == err_cnt_before + 1u &&
+                          pstats.last_dmabuf_close_error == -EIO,
+                          "B3f-1: dmabuf_close_err diagnostic recorded independently in coordinator stats");
+
+                    /* Repeated retry MUST NEVER issue a second close() on the reused fd number! */
+                    memset(&st_check, 0, sizeof(st_check));
+                    CHECK(xring_vdsp_retry_deferred_reclaim(&pops, &prem) == 0 && prem == 0u &&
+                          atomic_load(&rctx.close_calls) == 1u &&
+                          atomic_load(&rctx.reused_close_calls) == 0u &&
+                          fstat(rctx.reused_fd, &st_check) == 0 &&
+                          (uint64_t)st_check.st_dev == rctx.reused_dev &&
+                          (uint64_t)st_check.st_ino == rctx.reused_ino,
+                          "B3f-1: reused fd stays completely open and untouched across retries");
+                    xring_vdsp_coord_set_test_hooks(NULL);
+                    CHECK(close(rctx.reused_fd) == 0 && count_open_fds() == fdb_b2,
+                          "B3f-1: owner closes reused fd cleanly with fd_delta == 0");
+
+                    /* B3f-2: Original (st_dev, st_ino) mismatch before first close() refuses closing reused fd. */
+                    hctx.inject_munmap_err = -EIO;
+                    hctx.last_dmabuf_fd = -1;
+                    CHECK(xring_vdsp_submit_and_wait(&one_req, &srep) == -EIO &&
+                          srep.deferred_pending_count == 1u && hctx.last_dmabuf_fd >= 0,
+                          "B3f-2: stash unclosed dmabuf_fd for identity mismatch test");
+                    hctx.inject_munmap_err = 0;
+
+                    {
+                        int orig_dfd = hctx.last_dmabuf_fd;
+                        int repl_fd;
+                        CHECK(close(orig_dfd) == 0, "B3f-2: simulate external close of original fd");
+                        repl_fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
+                        if (repl_fd >= 0 && repl_fd != orig_dfd) {
+                            int dfd = dup2(repl_fd, orig_dfd);
+                            (void)close(repl_fd);
+                            repl_fd = dfd;
+                        }
+                        memset(&st_null, 0, sizeof(st_null));
+                        CHECK(repl_fd == orig_dfd && fstat(repl_fd, &st_null) == 0,
+                              "B3f-2: allocate unrelated /dev/null on same fd number");
+
+                        memset(&rctx, 0, sizeof(rctx));
+                        atomic_init(&rctx.close_calls, 0u);
+                        atomic_init(&rctx.reused_close_calls, 0u);
+                        rctx.orig_fd = orig_dfd;
+                        rctx.reused_fd = repl_fd;
+                        hooks.user_ctx = &rctx;
+                        hooks.posix_close_dmabuf_fn = b3_posix_close_dmabuf_hook;
+                        xring_vdsp_coord_set_test_hooks(&hooks);
+
+                        memset(&st_check, 0, sizeof(st_check));
+                        CHECK(xring_vdsp_retry_deferred_reclaim(&pops, &prem) == -EBADF && prem == 0u &&
+                              atomic_load(&rctx.close_calls) == 0u &&
+                              fstat(repl_fd, &st_check) == 0 &&
+                              st_check.st_dev == st_null.st_dev && st_check.st_ino == st_null.st_ino,
+                              "B3f-2: (st_dev, st_ino) mismatch blocks close() on reused fd and records -EBADF");
+                        xring_vdsp_coord_set_test_hooks(NULL);
+                        CHECK(close(repl_fd) == 0 && count_open_fds() == fdb_b2,
+                              "B3f-2: close unrelated replacement fd cleanly with fd_delta == 0");
+                    }
+
+                    /*
+                     * B3f-3 (baseline.3): Missing original identity (has_id == false when initial
+                     * fstat failed at alloc/map) MUST refuse closing any fd, record -EIDRM in
+                     * cleanup error & coordinator stats, clear fd=-1 to exit retry without loop,
+                     * and keep any reused fd completely untouched (both post-stash and pre-stash reuse).
+                     */
+                    {
+                        int orig_dfd;
+                        int repl_fd;
+
+                        /* B3f-3a: Initial fstat failed -> stashed with has_id==false -> reused post-stash. */
+                        hctx.last_dmabuf_fd = -1;
+                        hctx.reused_dmabuf_fd = -1;
+                        hctx.inject_close_dmabuf_on_alloc = true;
+                        hctx.inject_bad_iova = 0x10000000u;
+                        hctx.inject_unmap_err = -EIO;
+                        hctx.inject_close_xvp_on_unmap = true;
+                        hctx.inject_reuse_dmabuf_on_unmap = false;
+                        CHECK(xring_vdsp_submit_and_wait(&one_req, &srep) == -EACCES &&
+                              srep.deferred_release_pending && srep.deferred_pending_count == 1u &&
+                              hctx.last_dmabuf_fd >= 0 &&
+                              xring_vdsp_deferred_reclaim_count(&pops) == 2u,
+                              "B3f-3: stash deferred dmabuf record with has_id == false after initial fstat failure");
+                        hctx.inject_bad_iova = 0u;
+                        hctx.inject_unmap_err = 0;
+
+                        orig_dfd = hctx.last_dmabuf_fd;
+                        repl_fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
+                        if (repl_fd >= 0 && repl_fd != orig_dfd) {
+                            int dfd = dup2(repl_fd, orig_dfd);
+                            (void)close(repl_fd);
+                            repl_fd = dfd;
+                        }
+                        memset(&st_null, 0, sizeof(st_null));
+                        CHECK(repl_fd == orig_dfd && fstat(repl_fd, &st_null) == 0,
+                              "B3f-3: open unrelated /dev/null on same fd number after stash");
+
+                        xring_vdsp_posix_qcoord_get_stats(&pstats);
+                        err_cnt_before = pstats.dmabuf_close_error_count;
+                        memset(&rctx, 0, sizeof(rctx));
+                        atomic_init(&rctx.close_calls, 0u);
+                        atomic_init(&rctx.reused_close_calls, 0u);
+                        rctx.orig_fd = orig_dfd;
+                        rctx.reused_fd = repl_fd;
+                        memset(&hooks, 0, sizeof(hooks));
+                        hooks.user_ctx = &rctx;
+                        hooks.posix_close_dmabuf_fn = b3_posix_close_dmabuf_hook;
+                        xring_vdsp_coord_set_test_hooks(&hooks);
+
+                        memset(&st_check, 0, sizeof(st_check));
+                        CHECK(xring_vdsp_retry_deferred_reclaim(&pops, &prem) == -EIDRM && prem == 0u &&
+                              atomic_load(&rctx.close_calls) == 0u &&
+                              fstat(repl_fd, &st_check) == 0 &&
+                              st_check.st_dev == st_null.st_dev && st_check.st_ino == st_null.st_ino,
+                              "B3f-3: has_id == false refuses close() (0 calls), reports -EIDRM, and preserves reused fd");
+                        xring_vdsp_posix_qcoord_get_stats(&pstats);
+                        CHECK(pstats.deferred_count == 0u &&
+                              pstats.pending_close_queue_count == 0u &&
+                              pstats.open_queue_count == 0u &&
+                              pstats.dmabuf_close_error_count == err_cnt_before + 1u &&
+                              pstats.last_dmabuf_close_error == -EIDRM,
+                              "B3f-3: has_id == false records error in stats and safely retires deferred entry");
+                        CHECK(xring_vdsp_retry_deferred_reclaim(&pops, &prem) == 0 && prem == 0u &&
+                              atomic_load(&rctx.close_calls) == 0u,
+                              "B3f-3: retired has_id == false entry does not loop on subsequent retries");
+                        xring_vdsp_coord_set_test_hooks(NULL);
+                        CHECK(close(repl_fd) == 0 && count_open_fds() == fdb_b2,
+                              "B3f-3: close unrelated post-stash fd cleanly with fd_delta == 0");
+
+                        /* B3f-3b: Initial fstat failed at alloc -> fd reused BEFORE stash -> late stash never captures reused fd. */
+                        hctx.last_dmabuf_fd = -1;
+                        hctx.reused_dmabuf_fd = -1;
+                        hctx.inject_close_dmabuf_on_alloc = true;
+                        hctx.inject_bad_iova = 0x10000000u;
+                        hctx.inject_unmap_err = -EIO;
+                        hctx.inject_close_xvp_on_unmap = true;
+                        hctx.inject_reuse_dmabuf_on_unmap = true;
+                        CHECK(xring_vdsp_submit_and_wait(&one_req, &srep) == -EACCES &&
+                              srep.deferred_release_pending && srep.deferred_pending_count == 1u &&
+                              hctx.last_dmabuf_fd >= 0 &&
+                              hctx.reused_dmabuf_fd == hctx.last_dmabuf_fd,
+                              "B3f-3: pre-stash fd reuse still preserves has_id == false from failed alloc fstat");
+                        hctx.inject_bad_iova = 0u;
+                        hctx.inject_unmap_err = 0;
+
+                        repl_fd = hctx.reused_dmabuf_fd;
+                        memset(&st_null, 0, sizeof(st_null));
+                        CHECK(fstat(repl_fd, &st_null) == 0,
+                              "B3f-3: pre-stash reused /dev/null fd is open before reclaim");
+
+                        xring_vdsp_posix_qcoord_get_stats(&pstats);
+                        err_cnt_before = pstats.dmabuf_close_error_count;
+                        memset(&rctx, 0, sizeof(rctx));
+                        atomic_init(&rctx.close_calls, 0u);
+                        atomic_init(&rctx.reused_close_calls, 0u);
+                        rctx.orig_fd = hctx.last_dmabuf_fd;
+                        rctx.reused_fd = repl_fd;
+                        hooks.user_ctx = &rctx;
+                        hooks.posix_close_dmabuf_fn = b3_posix_close_dmabuf_hook;
+                        xring_vdsp_coord_set_test_hooks(&hooks);
+
+                        memset(&st_check, 0, sizeof(st_check));
+                        CHECK(xring_vdsp_retry_deferred_reclaim(&pops, &prem) == -EIDRM && prem == 0u &&
+                              atomic_load(&rctx.close_calls) == 0u &&
+                              fstat(repl_fd, &st_check) == 0 &&
+                              st_check.st_dev == st_null.st_dev && st_check.st_ino == st_null.st_ino,
+                              "B3f-3: pre-stash reused fd is also protected by has_id == false with 0 close() calls");
+                        xring_vdsp_posix_qcoord_get_stats(&pstats);
+                        CHECK(pstats.deferred_count == 0u &&
+                              pstats.dmabuf_close_error_count == err_cnt_before + 1u &&
+                              pstats.last_dmabuf_close_error == -EIDRM,
+                              "B3f-3: pre-stash has_id == false diagnostic recorded and entry retired");
+                        xring_vdsp_coord_set_test_hooks(NULL);
+                        CHECK(close(repl_fd) == 0 && count_open_fds() == fdb_b2,
+                              "B3f-3: close unrelated pre-stash fd cleanly with fd_delta == 0");
+                    }
+
+                    /* B3f-4: Synchronous unmap_dmabuf POSIX close(dmabuf_fd) -EIO marks fd closed & never re-closes reused fd. */
+                    hctx.inject_munmap_err = 0;
+                    xring_vdsp_posix_qcoord_get_stats(&pstats);
+                    err_cnt_before = pstats.dmabuf_close_error_count;
+                    memset(&rctx, 0, sizeof(rctx));
+                    atomic_init(&rctx.close_calls, 0u);
+                    atomic_init(&rctx.reused_close_calls, 0u);
+                    rctx.orig_fd = -1;
+                    rctx.reused_fd = -1;
+                    rctx.reuse_on_first_close = true;
+                    rctx.inject_err = -EIO;
+                    memset(&hooks, 0, sizeof(hooks));
+                    hooks.user_ctx = &rctx;
+                    hooks.posix_close_dmabuf_fn = b3_posix_close_dmabuf_hook;
+                    xring_vdsp_coord_set_test_hooks(&hooks);
+
+                    CHECK(xring_vdsp_submit_and_wait(&one_req, &srep) == -EIO &&
+                          srep.cleanup_error_code == -EIO &&
+                          !srep.deferred_release_pending &&
+                          xring_vdsp_deferred_reclaim_count(&pops) == 0u &&
+                          atomic_load(&rctx.close_calls) == 1u &&
+                          atomic_load(&rctx.reused_close_calls) == 0u &&
+                          rctx.reused_fd >= 0 && rctx.reused_fd == rctx.orig_fd,
+                          "B3f-4: synchronous POSIX close(dmabuf_fd) -EIO does not re-queue closed fd");
+                    xring_vdsp_posix_qcoord_get_stats(&pstats);
+                    CHECK(pstats.dmabuf_close_error_count == err_cnt_before + 1u &&
+                          pstats.last_dmabuf_close_error == -EIO,
+                          "B3f-4: synchronous POSIX dmabuf_close_err recorded in coordinator stats");
+                    memset(&st_check, 0, sizeof(st_check));
+                    CHECK(xring_vdsp_retry_deferred_reclaim(&pops, &prem) == 0 && prem == 0u &&
+                          atomic_load(&rctx.close_calls) == 1u &&
+                          fstat(rctx.reused_fd, &st_check) == 0 &&
+                          (uint64_t)st_check.st_dev == rctx.reused_dev &&
+                          (uint64_t)st_check.st_ino == rctx.reused_ino,
+                          "B3f-4: reused fd remains intact across retry_deferred_reclaim");
+                    xring_vdsp_coord_set_test_hooks(NULL);
+                    CHECK(close(rctx.reused_fd) == 0 && count_open_fds() == fdb_b2,
+                          "B3f-4: close reused fd cleanly with fd_delta == 0");
+
+                    /* B3g-4: POSIX uses_posix_close dual heap(-EBADF) + dmabuf(-EIO) close preserves both diagnostics without re-closing reused fd. */
+                    {
+                        xring_vdsp_dmabuf_alloc_diag_t pdiag;
+                        int pout_fd = -1;
+                        uint32_t pout_sz = 0u;
+
+                        xring_vdsp_posix_qcoord_get_stats(&pstats);
+                        err_cnt_before = pstats.dmabuf_close_error_count;
+                        memset(&rctx, 0, sizeof(rctx));
+                        atomic_init(&rctx.close_calls, 0u);
+                        atomic_init(&rctx.reused_close_calls, 0u);
+                        rctx.orig_fd = -1;
+                        rctx.reused_fd = -1;
+                        rctx.reuse_on_first_close = true;
+                        rctx.inject_err = -EIO;
+                        hooks.user_ctx = &rctx;
+                        hooks.posix_close_dmabuf_fn = b3_posix_close_dmabuf_hook;
+                        xring_vdsp_coord_set_test_hooks(&hooks);
+
+                        hctx.inject_close_heap_on_alloc = true;
+                        CHECK(xring_vdsp_dmabuf_alloc_ex("/dev/null", 4096u, &hops,
+                                                         &pout_fd, &pout_sz, NULL, &pdiag) == -EBADF &&
+                              pout_fd == -1 && pout_sz == 0u &&
+                              pdiag.heap_close_error == -EBADF &&
+                              pdiag.dmabuf_close_error == -EIO &&
+                              pdiag.unclosed_dmabuf_fd == -1 &&
+                              !pdiag.dmabuf_stashed_for_retry &&
+                              atomic_load(&rctx.close_calls) == 1u &&
+                              rctx.reused_fd >= 0 && rctx.reused_fd == rctx.orig_fd,
+                              "B3g-4: POSIX dual heap+dmabuf close failure preserves both errors and never re-queues fd");
+                        xring_vdsp_posix_qcoord_get_stats(&pstats);
+                        CHECK(pstats.dmabuf_close_error_count == err_cnt_before + 1u &&
+                              pstats.last_dmabuf_close_error == -EIO &&
+                              xring_vdsp_deferred_reclaim_count(&pops) == 0u,
+                              "B3g-4: POSIX dual close dmabuf error recorded cleanly with zero stale entries");
+                        memset(&st_check, 0, sizeof(st_check));
+                        CHECK(fstat(rctx.reused_fd, &st_check) == 0 &&
+                              (uint64_t)st_check.st_dev == rctx.reused_dev &&
+                              (uint64_t)st_check.st_ino == rctx.reused_ino,
+                              "B3g-4: reused fd after POSIX dual close stays untouched");
+                        xring_vdsp_coord_set_test_hooks(NULL);
+                        CHECK(close(rctx.reused_fd) == 0 && count_open_fds() == fdb_b2,
+                              "B3g-4: close reused fd cleanly with fd_delta == 0");
+                    }
+                }
+
+                pthread_mutex_destroy(&hctx.lock);
+            }
+        }
+    }
+
+    /* ---- P1-05: Retain resource records on rollback/unmap/munmap/close errors & separate errors ---- */
+    {
+        int qfd, db_fd = -1;
+        uint32_t aligned = 0u;
+        xring_vdsp_dmabuf_map_t dm;
+        void *cpu_ptr = NULL;
+        xring_vdsp_submit_req_t sreq;
+        xring_vdsp_submit_report_t srep;
+        xring_vdsp_pil_run_req_t preq;
+        xring_vdsp_pil_run_report_t prep;
+
+        /* 5a. map_dmabuf bad-IOVA rollback UNMAP failure retains mapping record + rollback error. */
+        qfd = mops.open_chr_fn(mops.user_ctx, XRING_VDSP_XVP_QUEUE_DEV_PATH, NULL);
+        CHECK(qfd >= 0 && xring_vdsp_dmabuf_alloc(NULL, 4096u, &mops, &db_fd, &aligned, NULL) == 0,
+              "P1-05: alloc dmabuf for bad-IOVA rollback test");
+        mock.inject_bad_iova = 0x10000000u; /* reserved SRAM */
+        mock.inject_unmap_err = -EIO;
+        CHECK(xring_vdsp_map_dmabuf(qfd, db_fd, aligned, XRING_VDSP_MEM_TYPE_GENERIC, &mops, &dm) == -EACCES &&
+              dm.vdsp_mapped && dm.iova == 0x10000000u && dm.has_owner &&
+              dm.dmabuf_fd == db_fd && dm.last_cleanup_error == -EIO &&
+              mock.mapped_dmabufs == 1,
+              "P1-05: bad-IOVA rollback UNMAP failure preserves -EACCES, live map record, and -EIO cleanup error");
+        mock.inject_bad_iova = 0u;
+        mock.inject_unmap_err = 0;
+        dm.owns_dmabuf_fd = true;
+        CHECK(xring_vdsp_unmap_dmabuf(qfd, &dm, &mops) == 0 &&
+              !dm.vdsp_mapped && dm.iova == 0u && !dm.has_owner && dm.dmabuf_fd == -1 &&
+              mops.close_fn(mops.user_ctx, qfd) == 0 && mock_is_zero_leak(&mock),
+              "P1-05: retry unmap after bad-IOVA rollback error cleans up with zero leak");
+
+        /* 5b. unmap_dmabuf retains cpu_mapped / vdsp_mapped / dmabuf_fd on munmap / UNMAP / close failures. */
+        qfd = mops.open_chr_fn(mops.user_ctx, XRING_VDSP_XVP_QUEUE_DEV_PATH, NULL);
+        CHECK(qfd >= 0 && xring_vdsp_dmabuf_alloc(NULL, 4096u, &mops, &db_fd, &aligned, NULL) == 0 &&
+              xring_vdsp_map_dmabuf(qfd, db_fd, aligned, XRING_VDSP_MEM_TYPE_GENERIC, &mops, &dm) == 0 &&
+              mops.mmap_fn(mops.user_ctx, db_fd, aligned, &cpu_ptr) == 0 && cpu_ptr != NULL,
+              "P1-05: setup mapped+mmapped dmabuf for granular release fault injection");
+        dm.owns_dmabuf_fd = true;
+        dm.cpu_addr = cpu_ptr;
+        dm.cpu_mapped = true;
+
+        mock.inject_munmap_err = -EIO;
+        mock.inject_unmap_err = -EBUSY;
+        CHECK(xring_vdsp_unmap_dmabuf(qfd, &dm, &mops) == -EIO &&
+              dm.cpu_mapped && dm.cpu_addr == cpu_ptr &&
+              dm.vdsp_mapped && dm.iova != 0u && dm.has_owner &&
+              dm.owns_dmabuf_fd && dm.dmabuf_fd == db_fd &&
+              dm.last_cleanup_error == -EIO &&
+              mock.cpu_mapped_dmabufs == 1 && mock.mapped_dmabufs == 1 &&
+              mock.open_dmabuf_fds == 1 &&
+              mock.close_while_mapped_violations == 0u &&
+              mock.close_while_cpu_mapped_violations == 0u,
+              "P1-05: failed munmap+UNMAP retains cpu_mapped, vdsp_mapped, iova, owner, and dmabuf_fd");
+
+        mock.inject_munmap_err = 0;
+        CHECK(xring_vdsp_unmap_dmabuf(qfd, &dm, &mops) == -EBUSY &&
+              !dm.cpu_mapped && dm.cpu_addr == NULL &&
+              dm.vdsp_mapped && dm.iova != 0u && dm.has_owner &&
+              dm.owns_dmabuf_fd && dm.dmabuf_fd == db_fd &&
+              mock.cpu_mapped_dmabufs == 0 && mock.mapped_dmabufs == 1 &&
+              mock.open_dmabuf_fds == 1 && mock.close_while_mapped_violations == 0u,
+              "P1-05: failed UNMAP alone still retains vdsp_mapped, iova, owner, and owned dmabuf_fd");
+
+        mock.inject_unmap_err = 0;
+        mock.inject_close_dmabuf_err = -EIO;
+        CHECK(xring_vdsp_unmap_dmabuf(qfd, &dm, &mops) == -EIO &&
+              !dm.vdsp_mapped && dm.iova == 0u && !dm.has_owner &&
+              dm.owns_dmabuf_fd && dm.dmabuf_fd == db_fd &&
+              dm.last_cleanup_error == -EIO &&
+              mock.mapped_dmabufs == 0 && mock.open_dmabuf_fds == 1,
+              "P1-05: failed close(dmabuf_fd) clears vdsp_mapped after UNMAP ok but retains dmabuf_fd");
+
+        mock.inject_close_dmabuf_err = 0;
+        CHECK(xring_vdsp_unmap_dmabuf(qfd, &dm, &mops) == 0 &&
+              !dm.owns_dmabuf_fd && dm.dmabuf_fd == -1 && dm.last_cleanup_error == 0 &&
+              mops.close_fn(mops.user_ctx, qfd) == 0 && mock_is_zero_leak(&mock),
+              "P1-05: final retry after clearing close fault releases cleanly with zero leak");
+
+        /* 5c. submit_and_wait bad-IOVA + rollback UNMAP failure preserves BOTH primary -EACCES and cleanup -EIO. */
+        memset(&sreq, 0, sizeof(sreq));
+        sreq.ops = &mops;
+        sreq.in_data = in_buf;
+        sreq.in_len = sizeof(in_buf);
+        sreq.out_data = out_buf;
+        sreq.out_cap = sizeof(out_buf);
+        mock.inject_bad_iova = 0x10000000u;
+        mock.inject_unmap_err = -EIO;
+        mock.inject_unmap_skip_probe = true;
+        CHECK(xring_vdsp_submit_and_wait(&sreq, &srep) == -EACCES &&
+              srep.error_code == -EACCES && strcmp(srep.stage, "map_in") == 0 &&
+              srep.cleanup_error_code == -EIO && strcmp(srep.cleanup_stage, "map_rollback") == 0 &&
+              srep.unmap_deferred_to_release && mock_is_zero_leak(&mock),
+              "P1-05: submit_and_wait preserves primary -EACCES and rollback cleanup -EIO with zero leak");
+        mock.inject_bad_iova = 0u;
+        mock.inject_unmap_err = 0;
+        mock.inject_unmap_skip_probe = false;
+
+        /* 5d. pil_run timeout + CANCEL -EBUSY + close(xvp_fd) error preserves both primary & cleanup errors. */
+        memset(&preq, 0, sizeof(preq));
+        preq.ops = &mops;
+        preq.elf_data = elf;
+        preq.elf_len = sizeof(elf);
+        preq.entry_name = "open_pil_smoke";
+        preq.in_data = in_buf;
+        preq.in_len = sizeof(in_buf);
+        preq.out_data = out_buf;
+        preq.out_cap = sizeof(out_buf);
+        mock.inject_pil_unload_timeout = true;
+        mock.inject_close_queue_err = -EIO;
+        CHECK(xring_vdsp_pil_run(&preq, &prep) == -ETIMEDOUT &&
+              prep.error_code == -ETIMEDOUT && strcmp(prep.stage, "unload_timeout") == 0 &&
+              prep.cleanup_error_code == -EIO && strcmp(prep.cleanup_stage, "close") == 0 &&
+              prep.unmap_deferred_to_release && prep.deferred_release_pending &&
+              mock.open_queue_fds == 1 && mock.deferred_reclaim_pending == 3 &&
+              mock.close_while_mapped_violations == 0u,
+              "P1-05: failed close(xvp_fd) preserves primary -ETIMEDOUT + cleanup -EIO and defers safely");
+        mock.inject_pil_unload_timeout = false;
+        mock.inject_close_queue_err = 0;
+        /* Close the surviving queue fd slot (700) to confirm deferred release drains to zero leak. */
+        CHECK(mops.close_fn(mops.user_ctx, 700) == 0 && mock_is_zero_leak(&mock),
+              "P1-05: closing retained xvp_fd after clearing close fault drains deferred records to zero leak");
+
+        /*
+         * B3 (P1-05): High-level teardown MUST persist surviving CPU mappings, unclosed dmabuf fds,
+         * and failed queue fd closes into the retryable cleanup table, preserving primary vs cleanup
+         * errors separately and reclaiming to 0 CPU maps / 0 open dmabuf fds / 0 open queue fds on retry.
+         */
+        {
+            uint32_t rem = 0u;
+            xring_vdsp_handshake_req_t hreq;
+            xring_vdsp_handshake_report_t hrep;
+
+            /* B3a: munmap fails (-EIO) while VDSP UNMAP succeeds -> records preserved -> retry drains cleanly. */
+            mock.inject_munmap_err = -EIO;
+            CHECK(xring_vdsp_submit_and_wait(&sreq, &srep) == -EIO &&
+                  !srep.submitted_ok && srep.error_code == -EIO &&
+                  srep.cleanup_error_code == -EIO && strcmp(srep.cleanup_stage, "unmap_out") == 0 &&
+                  srep.deferred_release_pending && srep.deferred_pending_count == 2u &&
+                  mock.open_queue_fds == 0 && mock.mapped_dmabufs == 0 &&
+                  mock.cpu_mapped_dmabufs == 2 && mock.open_dmabuf_fds == 2 &&
+                  mock.close_while_cpu_mapped_violations == 0u &&
+                  xring_vdsp_deferred_reclaim_count(&mops) == 2u,
+                  "B3a: munmap failure + VDSP UNMAP ok preserves CPU map & dmabuf ownership records");
+            CHECK(xring_vdsp_retry_deferred_reclaim(&mops, &rem) == -EIO && rem == 2u &&
+                  mock.cpu_mapped_dmabufs == 2 && mock.open_dmabuf_fds == 2,
+                  "B3a: retry while munmap fault persists retains records and reports -EIO");
+            mock.inject_munmap_err = 0;
+            CHECK(xring_vdsp_retry_deferred_reclaim(&mops, &rem) == 0 && rem == 0u &&
+                  mock.cpu_mapped_dmabufs == 0 && mock.open_dmabuf_fds == 0 &&
+                  xring_vdsp_deferred_reclaim_count(&mops) == 0u && mock_is_zero_leak(&mock),
+                  "B3a: retry after clearing munmap fault brings CPU maps and open dmabufs to exact 0");
+
+            /* B3b: Primary error (-ETIMEDOUT, clean CANCEL) + munmap failure (-EIO) -> both preserved separately. */
+            mock.inject_timeout = true;
+            mock.inject_munmap_err = -EIO;
+            CHECK(xring_vdsp_submit_and_wait(&sreq, &srep) == -ETIMEDOUT &&
+                  srep.error_code == -ETIMEDOUT && strcmp(srep.stage, "wait_timeout") == 0 &&
+                  srep.cleanup_error_code == -EIO && strcmp(srep.cleanup_stage, "unmap_out") == 0 &&
+                  srep.deferred_release_pending && srep.deferred_pending_count == 2u &&
+                  mock.mapped_dmabufs == 0 && mock.cpu_mapped_dmabufs == 2 && mock.open_dmabuf_fds == 2,
+                  "B3b: primary -ETIMEDOUT and cleanup -EIO preserved without masking either");
+            mock.inject_timeout = false;
+            mock.inject_munmap_err = 0;
+            CHECK(xring_vdsp_retry_deferred_reclaim(&mops, &rem) == 0 && rem == 0u &&
+                  mock_is_zero_leak(&mock),
+                  "B3b: retry recovers cleanly after primary + munmap error");
+
+            /* B3c: close(dmabuf_fd) failure after munmap & UNMAP succeed -> records preserved -> retry closes cleanly. */
+            mock.inject_close_dmabuf_err = -EIO;
+            CHECK(xring_vdsp_submit_and_wait(&sreq, &srep) == -EIO &&
+                  srep.cleanup_error_code == -EIO &&
+                  srep.deferred_release_pending && srep.deferred_pending_count == 2u &&
+                  mock.cpu_mapped_dmabufs == 0 && mock.mapped_dmabufs == 0 &&
+                  mock.open_dmabuf_fds == 2 && xring_vdsp_deferred_reclaim_count(&mops) == 2u,
+                  "B3c: close(dmabuf_fd) failure preserves unclosed dmabuf ownership records");
+            mock.inject_close_dmabuf_err = 0;
+            CHECK(xring_vdsp_retry_deferred_reclaim(&mops, &rem) == 0 && rem == 0u &&
+                  mock.open_dmabuf_fds == 0 && mock_is_zero_leak(&mock),
+                  "B3c: retry closes retained dmabuf fds to exact 0");
+
+            /* B3d: close(xvp_fd) failure in pil_run and handshake recovered solely via retry API (no fd guess). */
+            mock.inject_pil_unload_timeout = true;
+            mock.inject_close_queue_err = -EIO;
+            CHECK(xring_vdsp_pil_run(&preq, &prep) == -ETIMEDOUT &&
+                  prep.error_code == -ETIMEDOUT && strcmp(prep.stage, "unload_timeout") == 0 &&
+                  prep.cleanup_error_code == -EIO && strcmp(prep.cleanup_stage, "close") == 0 &&
+                  prep.deferred_release_pending && mock.open_queue_fds == 1 &&
+                  mock.deferred_reclaim_pending == 3 &&
+                  xring_vdsp_deferred_reclaim_count(&mops) == 4u,
+                  "B3d: pil_run failed close(xvp_fd) tracks queue fd + 3 deferred maps");
+            mock.inject_pil_unload_timeout = false;
+            mock.inject_close_queue_err = 0;
+            CHECK(xring_vdsp_retry_deferred_reclaim(&mops, &rem) == 0 && rem == 0u &&
+                  xring_vdsp_deferred_reclaim_count(&mops) == 0u && mock_is_zero_leak(&mock),
+                  "B3d: retry API closes retained xvp_fd and drains all 3 maps to zero leak");
+
+            memset(&hreq, 0, sizeof(hreq));
+            hreq.ops = &mops;
+            mock.inject_close_queue_err = -EIO;
+            CHECK(xring_vdsp_handshake(&hreq, &hrep) == -EIO &&
+                  hrep.cleanup_error_code == -EIO && strcmp(hrep.cleanup_stage, "close") == 0 &&
+                  mock.open_queue_fds == 1 && xring_vdsp_deferred_reclaim_count(&mops) == 1u,
+                  "B3d: handshake failed close(xvp_fd) retains pending close queue fd");
+            mock.inject_close_queue_err = 0;
+            CHECK(xring_vdsp_retry_deferred_reclaim(&mops, &rem) == 0 && rem == 0u &&
+                  xring_vdsp_deferred_reclaim_count(&mops) == 0u && mock_is_zero_leak(&mock),
+                  "B3d: retry API closes retained handshake xvp_fd to zero leak");
+
+            /*
+             * B3g (baseline.2): heap_fd close failure + dmabuf_fd close failure preserves BOTH
+             * diagnostics, retains non-POSIX unclosed dmabuf_fd for retry, and propagates errors.
+             */
+            {
+                b3_custom_fault_ctx_t dctx;
+                xring_vdsp_dev_ops_t dops;
+                xring_vdsp_dmabuf_alloc_diag_t diag;
+                xring_vdsp_submit_req_t dreq = sreq;
+                xring_vdsp_submit_report_t drep;
+                b2_interleave_ctx_t rfail;
+                xring_vdsp_coord_test_hooks_t rhooks;
+                int out_fd = -1;
+                uint32_t out_sz = 0u;
+
+                memset(&dctx, 0, sizeof(dctx));
+                dctx.inner = mops;
+                dctx.mock = &mock;
+                memset(&dops, 0, sizeof(dops));
+                dops.user_ctx = &dctx;
+                dops.open_chr_fn = b3_custom_open;
+                dops.close_fn = b3_custom_close;
+                dops.ioctl_fn = b3_custom_ioctl;
+                dops.mmap_fn = b3_custom_mmap;
+                dops.munmap_fn = b3_custom_munmap;
+
+                /* B3g-1: Direct xring_vdsp_dmabuf_alloc_ex dual close failure -> both errors recorded + stashed. */
+                dctx.heap_close_err = -EIO;
+                dctx.dmabuf_close_err = -EBUSY;
+                CHECK(xring_vdsp_dmabuf_alloc_ex(NULL, 4096u, &dops, &out_fd, &out_sz, NULL, &diag) == -EIO &&
+                      out_fd == -1 && out_sz == 0u &&
+                      dctx.heap_close_calls == 1u && dctx.dmabuf_close_calls == 1u &&
+                      diag.heap_close_error == -EIO && diag.dmabuf_close_error == -EBUSY &&
+                      diag.dmabuf_stash_error == 0 && diag.dmabuf_stashed_for_retry &&
+                      diag.unclosed_dmabuf_fd >= 1000 &&
+                      mock.open_heap_fds == 0 && mock.open_dmabuf_fds == 1 &&
+                      xring_vdsp_deferred_reclaim_count(&dops) == 1u,
+                      "B3g-1: dual heap+dmabuf close failure records both errors and stashes unclosed dmabuf_fd");
+                dctx.heap_close_err = 0;
+                dctx.dmabuf_close_err = 0;
+                CHECK(xring_vdsp_retry_deferred_reclaim(&dops, &rem) == 0 && rem == 0u &&
+                      xring_vdsp_deferred_reclaim_count(&dops) == 0u && mock_is_zero_leak(&mock),
+                      "B3g-1: retry reclaims unclosed dmabuf_fd from dual close failure to zero leak");
+
+                /* B3g-2: High-level submit_and_wait dual close failure preserves primary -EIO and cleanup -EBUSY. */
+                dctx.heap_close_err = -EIO;
+                dctx.dmabuf_close_err = -EBUSY;
+                dreq.ops = &dops;
+                CHECK(xring_vdsp_submit_and_wait(&dreq, &drep) == -EIO &&
+                      drep.error_code == -EIO && strcmp(drep.stage, "alloc_in") == 0 &&
+                      drep.cleanup_error_code == -EBUSY &&
+                      strcmp(drep.cleanup_stage, "alloc_close_dmabuf") == 0 &&
+                      drep.deferred_release_pending &&
+                      mock.open_queue_fds == 0 && mock.open_heap_fds == 0 && mock.open_dmabuf_fds == 1 &&
+                      xring_vdsp_deferred_reclaim_count(&dops) == 1u,
+                      "B3g-2: submit_and_wait preserves both heap close -EIO and dmabuf close -EBUSY");
+                dctx.heap_close_err = 0;
+                dctx.dmabuf_close_err = 0;
+                CHECK(xring_vdsp_retry_deferred_reclaim(&dops, &rem) == 0 && rem == 0u &&
+                      mock_is_zero_leak(&mock),
+                      "B3g-2: retry drains stashed dmabuf_fd after submit_and_wait dual close failure");
+
+                /* B3g-3: Dual close failure + realloc failure on direct unreserved alloc records dmabuf_stash_error. */
+                memset(&rfail, 0, sizeof(rfail));
+                atomic_init(&rfail.fail_realloc, true);
+                atomic_init(&rfail.realloc_fail_hits, 0u);
+                memset(&rhooks, 0, sizeof(rhooks));
+                rhooks.user_ctx = &rfail;
+                rhooks.realloc_fn = b2_test_realloc_hook;
+                xring_vdsp_coord_set_test_hooks(&rhooks);
+
+                dctx.heap_close_err = -EIO;
+                dctx.dmabuf_close_err = -EBUSY;
+                CHECK(xring_vdsp_dmabuf_alloc_ex(NULL, 4096u, &dops, &out_fd, &out_sz, NULL, &diag) == -EIO &&
+                      diag.heap_close_error == -EIO && diag.dmabuf_close_error == -EBUSY &&
+                      diag.dmabuf_stash_error == -ENOMEM && !diag.dmabuf_stashed_for_retry &&
+                      diag.unclosed_dmabuf_fd >= 1000 &&
+                      atomic_load(&rfail.realloc_fail_hits) >= 1u,
+                      "B3g-3: custom backend stash failure during dual close propagates -ENOMEM instead of dropping");
+                xring_vdsp_coord_set_test_hooks(NULL);
+                dctx.heap_close_err = 0;
+                dctx.dmabuf_close_err = 0;
+                CHECK(mops.close_fn(mops.user_ctx, diag.unclosed_dmabuf_fd) == 0 &&
+                      mock_is_zero_leak(&mock),
+                      "B3g-3: close unclosed_dmabuf_fd restores zero leak");
+
+                /*
+                 * B3h (baseline.2): Custom backend queue cleanup registration pre-reservation &
+                 * failure propagation (handshake, submit_and_wait, pil_run).
+                 */
+                atomic_store(&rfail.fail_realloc, true);
+                atomic_store(&rfail.realloc_fail_hits, 0u);
+                xring_vdsp_coord_set_test_hooks(&rhooks);
+                {
+                    uint64_t opens_before = mock.open_calls;
+                    xring_vdsp_handshake_req_t chreq;
+                    xring_vdsp_handshake_report_t chrep;
+                    xring_vdsp_pil_run_req_t cpreq = preq;
+                    xring_vdsp_pil_run_report_t cprep;
+
+                    memset(&chreq, 0, sizeof(chreq));
+                    chreq.ops = &dops;
+                    cpreq.ops = &dops;
+
+                    CHECK(xring_vdsp_handshake(&chreq, &chrep) == -ENOMEM &&
+                          strcmp(chrep.stage, "reserve_coord") == 0 &&
+                          mock.open_calls == opens_before,
+                          "B3h-1: custom handshake pre-reservation failure fails closed -ENOMEM with 0 device opens");
+                    CHECK(xring_vdsp_submit_and_wait(&dreq, &drep) == -ENOMEM &&
+                          strcmp(drep.stage, "reserve_coord") == 0 &&
+                          mock.open_calls == opens_before,
+                          "B3h-1: custom submit_and_wait pre-reservation failure fails closed -ENOMEM with 0 device opens");
+                    CHECK(xring_vdsp_pil_run(&cpreq, &cprep) == -ENOMEM &&
+                          strcmp(cprep.stage, "reserve_coord") == 0 &&
+                          mock.open_calls == opens_before,
+                          "B3h-1: custom pil_run pre-reservation failure fails closed -ENOMEM with 0 device opens");
+                }
+
+                /* B3h-2: After entry pre-reservation succeeds, runtime realloc failure still registers failed queue close! */
+                atomic_store(&rfail.fail_realloc, false);
+                atomic_store(&rfail.realloc_fail_hits, 0u);
+                dctx.queue_close_err = -EIO;
+                dctx.arm_realloc_fail_on_ioctl = true;
+                dctx.realloc_ctx = &rfail;
+                {
+                    xring_vdsp_handshake_req_t chreq;
+                    xring_vdsp_handshake_report_t chrep;
+
+                    memset(&chreq, 0, sizeof(chreq));
+                    chreq.ops = &dops;
+                    CHECK(xring_vdsp_handshake(&chreq, &chrep) == -EIO &&
+                          chrep.cleanup_error_code == -EIO &&
+                          strcmp(chrep.cleanup_stage, "close") == 0 &&
+                          atomic_load(&rfail.fail_realloc) &&
+                          atomic_load(&rfail.realloc_fail_hits) == 0u &&
+                          mock.open_queue_fds == 1 &&
+                          xring_vdsp_deferred_reclaim_count(&dops) == 1u,
+                          "B3h-2: custom handshake registers failed queue close with ZERO realloc via pre-reserved slot");
+                    /* Retrying while close still fails AND realloc still fails MUST re-insert with 0 drops. */
+                    CHECK(xring_vdsp_retry_deferred_reclaim(&dops, &rem) == -EIO && rem == 1u &&
+                          atomic_load(&rfail.realloc_fail_hits) == 0u &&
+                          xring_vdsp_deferred_reclaim_count(&dops) == 1u,
+                          "B3h-2: custom retry re-inserts surviving queue fd with ZERO realloc calls");
+                    dctx.queue_close_err = 0;
+                    CHECK(xring_vdsp_retry_deferred_reclaim(&dops, &rem) == 0 && rem == 0u &&
+                          xring_vdsp_deferred_reclaim_count(&dops) == 0u && mock_is_zero_leak(&mock),
+                          "B3h-2: clearing close fault drains custom queue fd cleanly to zero leak");
+
+                    /* Same test on submit_and_wait (queue close fails + maps deferred while realloc fails). */
+                    atomic_store(&rfail.fail_realloc, false);
+                    atomic_store(&rfail.realloc_fail_hits, 0u);
+                    dctx.queue_close_err = -EIO;
+                    dctx.arm_realloc_fail_on_ioctl = true;
+                    mock.inject_timeout = true;
+                    mock.inject_cancel_busy = true;
+                    CHECK(xring_vdsp_submit_and_wait(&dreq, &drep) == -ETIMEDOUT &&
+                          drep.cleanup_error_code == -EIO &&
+                          strcmp(drep.cleanup_stage, "close") == 0 &&
+                          atomic_load(&rfail.fail_realloc) &&
+                          atomic_load(&rfail.realloc_fail_hits) == 0u &&
+                          drep.deferred_release_pending &&
+                          mock.open_queue_fds == 1 &&
+                          xring_vdsp_deferred_reclaim_count(&dops) == 3u,
+                          "B3h-2: custom submit_and_wait registers queue fd + 2 maps with ZERO realloc via pre-reserved slots");
+                    mock.inject_timeout = false;
+                    mock.inject_cancel_busy = false;
+                    dctx.queue_close_err = 0;
+                    CHECK(xring_vdsp_retry_deferred_reclaim(&dops, &rem) == 0 && rem == 0u &&
+                          xring_vdsp_deferred_reclaim_count(&dops) == 0u && mock_is_zero_leak(&mock),
+                          "B3h-2: clearing close fault drains custom submit queue fd + 2 maps cleanly to zero leak");
+                }
+                xring_vdsp_coord_set_test_hooks(NULL);
+            }
+        }
+    }
+
+    /* ---- P1-06: Strict PT_DYNAMIC DT_NULL, unique tags, and per-entry relocation precheck ---- */
+    {
+        uint8_t mut[0x500];
+        xring_vdsp_xtlib_info_t xti;
+        xring_vdsp_pil_run_req_t preq;
+        xring_vdsp_pil_run_report_t prep;
+        char err[128];
+        uint64_t opens_before;
+
+        memset(&preq, 0, sizeof(preq));
+        preq.ops = &mops;
+        preq.elf_data = mut;
+        preq.elf_len = sizeof(mut);
+        preq.entry_name = "open_pil_smoke";
+
+        /* 6a. Missing DT_NULL terminator in PH[3] PT_DYNAMIC -> -EBADMSG before open(). */
+        memcpy(mut, elf, sizeof(mut));
+        for (i = 7u; i < 12u; ++i) {
+            wr_le32(mut + 0x200u + i * 8u, 0x6FFFFFFFu); /* non-NULL unknown tag filling rest of PT_DYNAMIC */
+            wr_le32(mut + 0x200u + i * 8u + 4u, 0u);
+        }
+        opens_before = mock.open_calls;
+        CHECK(xring_vdsp_elf_check_sram_xtlib_compat(mut, sizeof(mut), &xti, err, sizeof(err)) == -EBADMSG &&
+              strstr(err, "DT_NULL") != NULL &&
+              xring_vdsp_pil_run(&preq, &prep) == -EBADMSG &&
+              strcmp(prep.stage, "elf_precheck") == 0 && mock.open_calls == opens_before,
+              "P1-06: unterminated PT_DYNAMIC without DT_NULL rejected before hardware touch");
+
+        /* 6b. Duplicate critical dynamic tag (DT_INIT / DT_RELA) -> -EBADMSG. */
+        memcpy(mut, elf, sizeof(mut));
+        wr_le32(mut + 0x200u + 7u * 8u, 12u); /* second DT_INIT */
+        wr_le32(mut + 0x200u + 7u * 8u + 4u, 0x01000040u);
+        wr_le32(mut + 0x200u + 8u * 8u, 0u);  /* DT_NULL */
+        CHECK(xring_vdsp_elf_check_sram_xtlib_compat(mut, sizeof(mut), &xti, err, sizeof(err)) == -EBADMSG &&
+              strstr(err, "duplicate DT_INIT") != NULL,
+              "P1-06: duplicate DT_INIT tag rejected with -EBADMSG");
+
+        memcpy(mut, elf, sizeof(mut));
+        wr_le32(mut + 0x200u + 7u * 8u, 7u); /* second DT_RELA */
+        wr_le32(mut + 0x200u + 7u * 8u + 4u, 0x03000060u);
+        wr_le32(mut + 0x200u + 8u * 8u, 0u); /* DT_NULL */
+        CHECK(xring_vdsp_elf_check_sram_xtlib_compat(mut, sizeof(mut), &xti, err, sizeof(err)) == -EBADMSG &&
+              strstr(err, "duplicate DT_RELA") != NULL,
+              "P1-06: duplicate DT_RELA tag rejected with -EBADMSG");
+
+        /* 6c. Relocation with non-zero symbol index -> -EPROTO. */
+        memcpy(mut, elf, sizeof(mut));
+        wr_le32(mut + 0x260u + 4u, (1u << 8) | 35u);
+        CHECK(xring_vdsp_elf_check_sram_xtlib_compat(mut, sizeof(mut), &xti, err, sizeof(err)) == -EPROTO &&
+              strstr(err, "symbol index") != NULL,
+              "P1-06: relocation with non-zero symbol index rejected");
+
+        /* 6d. Unsupported dynamic relocation type (R_XTENSA_32 = 1) -> -EPROTO. */
+        memcpy(mut, elf, sizeof(mut));
+        wr_le32(mut + 0x260u + 4u, 1u);
+        CHECK(xring_vdsp_elf_check_sram_xtlib_compat(mut, sizeof(mut), &xti, err, sizeof(err)) == -EPROTO &&
+              strstr(err, "relocation type") != NULL,
+              "P1-06: unsupported dynamic relocation type rejected");
+
+        /* 6e. CONST16 relocation offset outside PH[0] -> -EPROTO. */
+        memcpy(mut, elf, sizeof(mut));
+        wr_le32(mut + 0x260u + 0u, 0x02000000u); /* in PH[1] instead of PH[0] */
+        CHECK(xring_vdsp_elf_check_sram_xtlib_compat(mut, sizeof(mut), &xti, err, sizeof(err)) == -EPROTO &&
+              strstr(err, "outside PH[0]") != NULL,
+              "P1-06: CONST16 relocation offset outside PH[0] rejected");
+
+        /* 6f. CONST16 relocation targeting non-CONST16 opcode -> -EPROTO. */
+        memcpy(mut, elf, sizeof(mut));
+        mut[0x100u + 0x24u] = 0x36u;
+        CHECK(xring_vdsp_elf_check_sram_xtlib_compat(mut, sizeof(mut), &xti, err, sizeof(err)) == -EPROTO &&
+              strstr(err, "CONST16") != NULL,
+              "P1-06: SLOT0 relocation targeting non-CONST16 opcode rejected");
+
+        /* 6g. CONST16 relocation target r_add outside PH[0]/PH[1] -> -EPROTO. */
+        memcpy(mut, elf, sizeof(mut));
+        wr_le32(mut + 0x260u + 8u, 0x03000000u);
+        wr_le32(mut + 0x260u + 20u, 0x03000000u);
+        CHECK(xring_vdsp_elf_check_sram_xtlib_compat(mut, sizeof(mut), &xti, err, sizeof(err)) == -EPROTO &&
+              strstr(err, "outside PH[0]/PH[1]") != NULL,
+              "P1-06: CONST16 relocation target outside PH[0]/PH[1] rejected");
+
+        /* 6h. Unpaired / mismatched CONST16 ALT/OP pair -> -EPROTO. */
+        memcpy(mut, elf, sizeof(mut));
+        wr_le32(mut + 0x260u + 20u, 0x02000004u); /* OP target != ALT target */
+        CHECK(xring_vdsp_elf_check_sram_xtlib_compat(mut, sizeof(mut), &xti, err, sizeof(err)) == -EPROTO &&
+              strstr(err, "mismatched") != NULL,
+              "P1-06: mismatched CONST16 ALT/OP targets rejected");
+
+        /* 6i. R_XTENSA_RELATIVE positive (valid PH[1] pointer to PH[0]) and negative (out-of-segment / bss). */
+        memcpy(mut, elf, sizeof(mut));
+        wr_le32(mut + 0x180u + 0u, 0x01000020u);  /* pointer inside PH[1] file data -> PH[0] */
+        wr_le32(mut + 0x200u + 3u * 8u + 4u, 12u); /* DT_RELASZ = 1 entry */
+        wr_le32(mut + 0x260u + 0u, 0x02000000u);
+        wr_le32(mut + 0x260u + 4u, 5u);            /* R_XTENSA_RELATIVE */
+        wr_le32(mut + 0x260u + 8u, 0u);
+        CHECK(xring_vdsp_elf_check_sram_xtlib_compat(mut, sizeof(mut), &xti, err, sizeof(err)) == 0 &&
+              xti.compat_ok && xti.rela_count == 1u,
+              "P1-06: valid R_XTENSA_RELATIVE in PH[1] file data accepted");
+
+        wr_le32(mut + 0x260u + 0u, 0x02000040u); /* past PH[1] filesz (0x40), into .bss */
+        CHECK(xring_vdsp_elf_check_sram_xtlib_compat(mut, sizeof(mut), &xti, err, sizeof(err)) == -EPROTO,
+              "P1-06: R_XTENSA_RELATIVE targeting .bss past PH[1] filesz rejected");
+
+        wr_le32(mut + 0x260u + 0u, 0x02000000u);
+        wr_le32(mut + 0x180u + 0u, 0x04000000u); /* bad pointer value outside PH[0]/PH[1] */
+        CHECK(xring_vdsp_elf_check_sram_xtlib_compat(mut, sizeof(mut), &xti, err, sizeof(err)) == -EPROTO,
+              "P1-06: R_XTENSA_RELATIVE pointer outside PH[0]/PH[1] rejected");
+
+        /* 6j. DT_RELA overlapping PT_DYNAMIC -> -EPROTO. */
+        memcpy(mut, elf, sizeof(mut));
+        wr_le32(mut + 0x200u + 2u * 8u + 4u, 0x03000050u);
+        CHECK(xring_vdsp_elf_check_sram_xtlib_compat(mut, sizeof(mut), &xti, err, sizeof(err)) == -EPROTO &&
+              strstr(err, "overlaps PT_DYNAMIC") != NULL,
+              "P1-06: DT_RELA overlapping PT_DYNAMIC rejected");
+
+        /* 6k. Missing Xtensa entry opcode (0x36) at e_entry -> -EPROTO. */
+        memcpy(mut, elf, sizeof(mut));
+        mut[0x100u + 0x20u] = 0x00u;
+        CHECK(xring_vdsp_elf_check_sram_xtlib_compat(mut, sizeof(mut), &xti, err, sizeof(err)) == -EPROTO &&
+              strstr(err, "entry opcode") != NULL,
+              "P1-06: e_entry missing Xtensa entry opcode 0x36 rejected");
+
+        /*
+         * B4 (P1-06): Strict half-open segment target bounds [base, base + size):
+         *   PH[0] .text is [0x01000000, 0x01000080), PH[1] .data is [0x02000000, 0x02000080).
+         *   Exact base+size MUST reject (-EPROTO); base+size-1 MUST pass (0).
+         */
+        memcpy(mut, elf, sizeof(mut));
+        wr_le32(mut + 0x260u + 8u, 0x01000080u);  /* PH[0] exact end */
+        wr_le32(mut + 0x260u + 20u, 0x01000080u);
+        CHECK(xring_vdsp_elf_check_sram_xtlib_compat(mut, sizeof(mut), &xti, err, sizeof(err)) == -EPROTO &&
+              strstr(err, "outside PH[0]/PH[1]") != NULL,
+              "B4: CONST16 target == PH[0] base+filesz strictly rejected (-EPROTO)");
+
+        wr_le32(mut + 0x260u + 8u, 0x0100007Fu);  /* PH[0] last valid byte */
+        wr_le32(mut + 0x260u + 20u, 0x0100007Fu);
+        CHECK(xring_vdsp_elf_check_sram_xtlib_compat(mut, sizeof(mut), &xti, err, sizeof(err)) == 0 &&
+              xti.compat_ok,
+              "B4: CONST16 target == PH[0] base+filesz-1 accepted");
+
+        wr_le32(mut + 0x260u + 8u, 0x02000080u);  /* PH[1] exact end */
+        wr_le32(mut + 0x260u + 20u, 0x02000080u);
+        CHECK(xring_vdsp_elf_check_sram_xtlib_compat(mut, sizeof(mut), &xti, err, sizeof(err)) == -EPROTO &&
+              strstr(err, "outside PH[0]/PH[1]") != NULL,
+              "B4: CONST16 target == PH[1] base+memsz strictly rejected (-EPROTO)");
+
+        wr_le32(mut + 0x260u + 8u, 0x0200007Fu);  /* PH[1] last valid byte */
+        wr_le32(mut + 0x260u + 20u, 0x0200007Fu);
+        CHECK(xring_vdsp_elf_check_sram_xtlib_compat(mut, sizeof(mut), &xti, err, sizeof(err)) == 0 &&
+              xti.compat_ok,
+              "B4: CONST16 target == PH[1] base+memsz-1 accepted");
+
+        /* R_XTENSA_RELATIVE strict half-open target boundary tests */
+        memcpy(mut, elf, sizeof(mut));
+        wr_le32(mut + 0x200u + 3u * 8u + 4u, 12u); /* DT_RELASZ = 1 entry */
+        wr_le32(mut + 0x260u + 0u, 0x02000000u);
+        wr_le32(mut + 0x260u + 4u, 5u);            /* R_XTENSA_RELATIVE */
+        wr_le32(mut + 0x260u + 8u, 0u);
+
+        wr_le32(mut + 0x180u + 0u, 0x01000080u);   /* PH[0] exact end */
+        CHECK(xring_vdsp_elf_check_sram_xtlib_compat(mut, sizeof(mut), &xti, err, sizeof(err)) == -EPROTO &&
+              strstr(err, "outside PH[0]/PH[1]") != NULL,
+              "B4: R_XTENSA_RELATIVE target == PH[0] base+filesz strictly rejected (-EPROTO)");
+
+        wr_le32(mut + 0x180u + 0u, 0x0100007Fu);   /* PH[0] last valid byte */
+        CHECK(xring_vdsp_elf_check_sram_xtlib_compat(mut, sizeof(mut), &xti, err, sizeof(err)) == 0 &&
+              xti.compat_ok,
+              "B4: R_XTENSA_RELATIVE target == PH[0] base+filesz-1 accepted");
+
+        wr_le32(mut + 0x180u + 0u, 0x02000080u);   /* PH[1] exact end */
+        CHECK(xring_vdsp_elf_check_sram_xtlib_compat(mut, sizeof(mut), &xti, err, sizeof(err)) == -EPROTO &&
+              strstr(err, "outside PH[0]/PH[1]") != NULL,
+              "B4: R_XTENSA_RELATIVE target == PH[1] base+memsz strictly rejected (-EPROTO)");
+
+        wr_le32(mut + 0x180u + 0u, 0x0200007Fu);   /* PH[1] last valid byte */
+        CHECK(xring_vdsp_elf_check_sram_xtlib_compat(mut, sizeof(mut), &xti, err, sizeof(err)) == 0 &&
+              xti.compat_ok,
+              "B4: R_XTENSA_RELATIVE target == PH[1] base+memsz-1 accepted");
+
+        CHECK(mock_is_zero_leak(&mock), "P1-06: zero mock leak after all precheck tests");
+    }
+
+    xring_vdsp_mock_dev_destroy(&mock);
+}
+
 int main(int argc, char **argv)
 {
     const char *tmp_dir = (argc >= 2) ? argv[1] : ".build_tmp/vdsp_ut";
@@ -4232,6 +6585,7 @@ int main(int argc, char **argv)
 
     test_math_and_parsers();
     test_hardened_io(tmp_dir);
+    test_write_file_safe_protection(tmp_dir);
     test_fifo_toctou_pinned(tmp_dir);
     test_lut3d_engine();
     test_plugin_validator();
@@ -4241,6 +6595,8 @@ int main(int argc, char **argv)
     test_xvp_queue_dmabuf_and_submit(tmp_dir);
     test_handshake_and_pil_lifecycle(tmp_dir);
     test_256b_smmu_guard_and_pil_cli_api();
+    test_p1_01_02_03_protocol_and_smoke_contracts();
+    test_p1_04_05_06_lifecycle_rollback_and_pil_precheck(tmp_dir);
     test_concurrent_tsan(tmp_dir);
 
     fd_after = count_open_fds();

@@ -124,11 +124,1217 @@ typedef struct {
 } mock_pil_slot_t;
 
 typedef struct {
-    uint32_t           next_msg_id;
-    mock_dmabuf_slot_t dmabufs[MOCK_FD_SLOTS];
-    mock_task_slot_t   tasks[MOCK_TASK_SLOTS];
-    mock_pil_slot_t    pils[MOCK_PIL_SLOTS];
+    bool     in_use;
+    int      dmabuf_fd;
+    bool     owns_dmabuf_fd;
+    uint32_t size;
+    uint32_t iova;
+    bool     vdsp_mapped;
+    bool     cpu_mapped;
+    void    *cpu_addr;
+    bool     pil_bound;
+    uint32_t pil_func_id;
+} mock_deferred_reclaim_t;
+
+typedef struct {
+    uint32_t                next_msg_id;
+    uint64_t                pending_close_queue_fd_mask;
+    mock_dmabuf_slot_t      dmabufs[MOCK_FD_SLOTS];
+    mock_task_slot_t        tasks[MOCK_TASK_SLOTS];
+    mock_pil_slot_t         pils[MOCK_PIL_SLOTS];
+    mock_deferred_reclaim_t deferred[MOCK_FD_SLOTS];
 } mock_runtime_state_t;
+
+/* Process-wide multi-queue deferred/pending cleanup coordinator for POSIX /dev/xvp_queue. */
+#define POSIX_QCOORD_INIT_CAP        64u
+#define POSIX_QCOORD_HARD_MAX_SLOTS  65536u
+
+typedef struct {
+    int      fd;
+    dev_t    dev;
+    dev_t    rdev;
+    bool     close_pending;
+    uint64_t attempt_gen;
+} posix_open_queue_entry_t;
+
+typedef struct {
+    bool     has_dev;
+    dev_t    dev;
+    dev_t    rdev;
+    int      dmabuf_fd;
+    bool     owns_dmabuf_fd;
+    bool     dmabuf_close_attempted;
+    int      dmabuf_close_err;
+    bool     has_dmabuf_id;
+    uint64_t dmabuf_dev;
+    uint64_t dmabuf_ino;
+    uint32_t size;
+    uint32_t iova;
+    bool     vdsp_mapped;
+    bool     cpu_mapped;
+    void    *cpu_addr;
+    bool     pil_bound;
+    uint32_t pil_func_id;
+    uint64_t attempt_gen;
+} posix_deferred_reclaim_t;
+
+typedef struct {
+    xring_vdsp_dev_ops_t ops;
+    bool                 is_queue_fd;
+    int                  xvp_fd;
+    int                  dmabuf_fd;
+    bool                 owns_dmabuf_fd;
+    uint32_t             size;
+    int32_t              mem_type;
+    uint32_t             iova;
+    bool                 vdsp_mapped;
+    bool                 cpu_mapped;
+    void                *cpu_addr;
+    bool                 pil_bound;
+    uint32_t             pil_func_id;
+    uint64_t             attempt_gen;
+} custom_pending_cleanup_t;
+
+static pthread_mutex_t           g_posix_qcoord_lock = PTHREAD_MUTEX_INITIALIZER;
+static posix_open_queue_entry_t *g_posix_open_queues = NULL;
+static size_t                    g_posix_open_queues_len = 0u;
+static size_t                    g_posix_open_queues_cap = 0u;
+static uint32_t                  g_posix_open_queues_max = 0u; /* 0 -> POSIX_QCOORD_HARD_MAX_SLOTS */
+static posix_deferred_reclaim_t *g_posix_deferred = NULL;
+static size_t                    g_posix_deferred_len = 0u;
+static size_t                    g_posix_deferred_cap = 0u;
+static size_t                    g_posix_deferred_reserved = 0u;
+static size_t                    g_posix_deferred_reclaim_reserved = 0u;
+static uint32_t                  g_posix_dmabuf_close_errors = 0u;
+static int                       g_posix_last_dmabuf_close_err = 0;
+static uint64_t                  g_posix_drain_gen = 0u;
+
+static pthread_mutex_t           g_custom_cleanup_lock = PTHREAD_MUTEX_INITIALIZER;
+static custom_pending_cleanup_t *g_custom_cleanup = NULL;
+static size_t                    g_custom_cleanup_len = 0u;
+static size_t                    g_custom_cleanup_cap = 0u;
+static size_t                    g_custom_cleanup_reserved = 0u;
+static size_t                    g_custom_cleanup_reclaim_reserved = 0u;
+static uint64_t                  g_custom_drain_gen = 0u;
+
+/* Leaf lock (never acquires any other lock inside) for offline test hooks. */
+static pthread_mutex_t                g_coord_hooks_lock = PTHREAD_MUTEX_INITIALIZER;
+static xring_vdsp_coord_test_hooks_t  g_coord_hooks;
+
+static bool path_is_queue_node(const char *path);
+static bool path_is_mdr_node(const char *path);
+static int posix_munmap_fd(void *ctx, void *addr, size_t len);
+static bool ops_is_direct_mock(const xring_vdsp_dev_ops_t *ops);
+static bool ops_is_posix_coord(const xring_vdsp_dev_ops_t *ops);
+static bool ops_uses_posix_close(const xring_vdsp_dev_ops_t *ops);
+static int mock_stash_deferred_slot(
+    xring_vdsp_mock_xvp_dev_t *m,
+    const xring_vdsp_dmabuf_map_t *map,
+    bool force_stash,
+    bool pil_bound,
+    uint32_t pil_func_id,
+    bool *out_stashed);
+
+static void coord_hooks_snapshot(xring_vdsp_coord_test_hooks_t *out)
+{
+    pthread_mutex_lock(&g_coord_hooks_lock);
+    *out = g_coord_hooks;
+    pthread_mutex_unlock(&g_coord_hooks_lock);
+}
+
+static void *coord_realloc(void *ptr, size_t bytes)
+{
+    xring_vdsp_coord_test_hooks_t hooks;
+
+    coord_hooks_snapshot(&hooks);
+    if (hooks.realloc_fn)
+        return hooks.realloc_fn(hooks.user_ctx, ptr, bytes);
+    return realloc(ptr, bytes);
+}
+
+static void posix_qcoord_record_dmabuf_close_err(int err)
+{
+    if (err == 0)
+        return;
+    pthread_mutex_lock(&g_posix_qcoord_lock);
+    g_posix_dmabuf_close_errors++;
+    g_posix_last_dmabuf_close_err = err;
+    pthread_mutex_unlock(&g_posix_qcoord_lock);
+}
+
+static void capture_posix_dmabuf_id(int dmabuf_fd,
+                                    bool *out_has_id,
+                                    uint64_t *out_dev,
+                                    uint64_t *out_ino)
+{
+    struct stat st;
+
+    if (out_has_id)
+        *out_has_id = false;
+    if (out_dev)
+        *out_dev = 0u;
+    if (out_ino)
+        *out_ino = 0u;
+    if (dmabuf_fd < 0)
+        return;
+
+    memset(&st, 0, sizeof(st));
+    errno = 0;
+    if (fstat(dmabuf_fd, &st) == 0) {
+        if (out_has_id)
+            *out_has_id = true;
+        if (out_dev)
+            *out_dev = (uint64_t)st.st_dev;
+        if (out_ino)
+            *out_ino = (uint64_t)st.st_ino;
+    }
+}
+
+/*
+ * B3 (Linux close(2) semantics):
+ *   - Only close a POSIX dmabuf_fd that has NEVER had close() attempted yet, and
+ *     ONLY when its original (st_dev, st_ino) identity was captured (has_id == true)
+ *     and matches fstat(fd) immediately before closing. If has_id is false or
+ *     fstat(fd) fails/mismatches, refuse closing so a reused fd is never closed.
+ *   - Once close() runs on a fd, Linux has already released the fd slot even on
+ *     EIO/EINTR; immediately clear fd=-1/owns=false/attempted=true and record any
+ *     diagnostic error so no retry can ever close a reused fd belonging to another
+ *     thread or resource.
+ */
+static int posix_close_dmabuf_once(int *fd_ptr,
+                                   bool *owns_ptr,
+                                   bool *attempted_ptr,
+                                   bool has_id,
+                                   uint64_t exp_dev,
+                                   uint64_t exp_ino,
+                                   int *out_err)
+{
+    int fd;
+    int crc;
+    struct stat st;
+    xring_vdsp_coord_test_hooks_t hooks;
+
+    if (out_err)
+        *out_err = 0;
+    if (!fd_ptr || !owns_ptr)
+        return -EINVAL;
+
+    fd = *fd_ptr;
+    if (!(*owns_ptr) || fd < 0) {
+        *fd_ptr = -1;
+        *owns_ptr = false;
+        return 0;
+    }
+    if (attempted_ptr && *attempted_ptr) {
+        *fd_ptr = -1;
+        *owns_ptr = false;
+        return 0;
+    }
+
+    memset(&st, 0, sizeof(st));
+    errno = 0;
+    if (!has_id ||
+        fstat(fd, &st) != 0 ||
+        (uint64_t)st.st_dev != exp_dev ||
+        (uint64_t)st.st_ino != exp_ino) {
+        int id_err = has_id ? -EBADF : -EIDRM;
+        *fd_ptr = -1;
+        *owns_ptr = false;
+        if (attempted_ptr)
+            *attempted_ptr = true;
+        if (out_err)
+            *out_err = id_err;
+        posix_qcoord_record_dmabuf_close_err(id_err);
+        return id_err;
+    }
+
+    coord_hooks_snapshot(&hooks);
+    if (hooks.posix_close_dmabuf_fn) {
+        crc = hooks.posix_close_dmabuf_fn(hooks.user_ctx, fd);
+    } else {
+        errno = 0;
+        crc = (close(fd) == 0) ? 0 : ((errno > 0) ? -errno : -EIO);
+    }
+
+    *fd_ptr = -1;
+    *owns_ptr = false;
+    if (attempted_ptr)
+        *attempted_ptr = true;
+
+    if (crc != 0) {
+        int err = (crc < 0) ? crc : -EPROTO;
+        if (out_err)
+            *out_err = err;
+        posix_qcoord_record_dmabuf_close_err(err);
+        return err;
+    }
+    return 0;
+}
+
+static uint32_t popcount_u64_dev(uint64_t v)
+{
+    uint32_t cnt = 0u;
+    while (v != 0u) {
+        v &= (v - 1u);
+        cnt++;
+    }
+    return cnt;
+}
+
+static uint32_t posix_qcoord_effective_open_limit_locked(void)
+{
+    return (g_posix_open_queues_max > 0u)
+        ? g_posix_open_queues_max
+        : POSIX_QCOORD_HARD_MAX_SLOTS;
+}
+
+static void posix_qcoord_maybe_shrink_locked(void)
+{
+    if (g_posix_open_queues_len == 0u && g_posix_open_queues != NULL) {
+        free(g_posix_open_queues);
+        g_posix_open_queues = NULL;
+        g_posix_open_queues_cap = 0u;
+    }
+    /*
+     * B2: Never shrink below g_posix_deferred_len + g_posix_deferred_reserved +
+     * g_posix_deferred_reclaim_reserved so in-flight unlocked reclaim batches retain
+     * infallible zero-allocation re-insert capacity.
+     */
+    if (g_posix_deferred_len == 0u &&
+        g_posix_deferred_reserved == 0u &&
+        g_posix_deferred_reclaim_reserved == 0u &&
+        g_posix_deferred != NULL) {
+        free(g_posix_deferred);
+        g_posix_deferred = NULL;
+        g_posix_deferred_cap = 0u;
+    }
+}
+
+static int posix_qcoord_ensure_deferred_cap_locked(size_t needed)
+{
+    size_t new_cap;
+    posix_deferred_reclaim_t *grown;
+
+    if (needed <= g_posix_deferred_cap)
+        return 0;
+    new_cap = (g_posix_deferred_cap == 0u) ? POSIX_QCOORD_INIT_CAP : g_posix_deferred_cap;
+    while (new_cap < needed) {
+        if (new_cap > SIZE_MAX / 2u) {
+            new_cap = needed;
+            break;
+        }
+        new_cap *= 2u;
+    }
+    if (new_cap > SIZE_MAX / sizeof(*grown))
+        return -ENOMEM;
+    grown = (posix_deferred_reclaim_t *)coord_realloc(g_posix_deferred, new_cap * sizeof(*grown));
+    if (!grown)
+        return -ENOMEM;
+    g_posix_deferred = grown;
+    g_posix_deferred_cap = new_cap;
+    return 0;
+}
+
+static int posix_qcoord_reserve_deferred(size_t count)
+{
+    size_t in_use;
+    size_t needed;
+    int rc;
+
+    if (count == 0u)
+        return 0;
+    pthread_mutex_lock(&g_posix_qcoord_lock);
+    if (g_posix_deferred_reserved > SIZE_MAX - g_posix_deferred_reclaim_reserved) {
+        pthread_mutex_unlock(&g_posix_qcoord_lock);
+        return -ENOMEM;
+    }
+    in_use = g_posix_deferred_reserved + g_posix_deferred_reclaim_reserved;
+    if (g_posix_deferred_len > SIZE_MAX - in_use) {
+        pthread_mutex_unlock(&g_posix_qcoord_lock);
+        return -ENOMEM;
+    }
+    in_use += g_posix_deferred_len;
+    if (count > SIZE_MAX - in_use) {
+        pthread_mutex_unlock(&g_posix_qcoord_lock);
+        return -ENOMEM;
+    }
+    needed = in_use + count;
+    rc = posix_qcoord_ensure_deferred_cap_locked(needed);
+    if (rc == 0)
+        g_posix_deferred_reserved += count;
+    pthread_mutex_unlock(&g_posix_qcoord_lock);
+    return rc;
+}
+
+static void posix_qcoord_unreserve_deferred(size_t count)
+{
+    if (count == 0u)
+        return;
+    pthread_mutex_lock(&g_posix_qcoord_lock);
+    if (count >= g_posix_deferred_reserved)
+        g_posix_deferred_reserved = 0u;
+    else
+        g_posix_deferred_reserved -= count;
+    posix_qcoord_maybe_shrink_locked();
+    pthread_mutex_unlock(&g_posix_qcoord_lock);
+}
+
+static int posix_qcoord_track_open(int fd, dev_t dev, dev_t rdev)
+{
+    size_t i;
+    uint32_t max_lim;
+
+    if (fd < 0)
+        return -EBADF;
+
+    pthread_mutex_lock(&g_posix_qcoord_lock);
+    for (i = 0u; i < g_posix_open_queues_len; ++i) {
+        if (g_posix_open_queues[i].fd == fd) {
+            g_posix_open_queues[i].dev = dev;
+            g_posix_open_queues[i].rdev = rdev;
+            g_posix_open_queues[i].close_pending = false;
+            g_posix_open_queues[i].attempt_gen = 0u;
+            pthread_mutex_unlock(&g_posix_qcoord_lock);
+            return 0;
+        }
+    }
+    max_lim = posix_qcoord_effective_open_limit_locked();
+    if (g_posix_open_queues_len >= (size_t)max_lim) {
+        pthread_mutex_unlock(&g_posix_qcoord_lock);
+        return -ENOSPC;
+    }
+    if (g_posix_open_queues_len == g_posix_open_queues_cap) {
+        size_t new_cap = (g_posix_open_queues_cap == 0u)
+            ? POSIX_QCOORD_INIT_CAP
+            : (g_posix_open_queues_cap * 2u);
+        posix_open_queue_entry_t *grown;
+        if (new_cap > (size_t)max_lim)
+            new_cap = (size_t)max_lim;
+        if (new_cap <= g_posix_open_queues_len)
+            new_cap = g_posix_open_queues_len + 1u;
+        if (new_cap > SIZE_MAX / sizeof(*grown)) {
+            pthread_mutex_unlock(&g_posix_qcoord_lock);
+            return -ENOMEM;
+        }
+        grown = (posix_open_queue_entry_t *)realloc(
+            g_posix_open_queues, new_cap * sizeof(*grown));
+        if (!grown) {
+            pthread_mutex_unlock(&g_posix_qcoord_lock);
+            return -ENOMEM;
+        }
+        g_posix_open_queues = grown;
+        g_posix_open_queues_cap = new_cap;
+    }
+    g_posix_open_queues[g_posix_open_queues_len].fd = fd;
+    g_posix_open_queues[g_posix_open_queues_len].dev = dev;
+    g_posix_open_queues[g_posix_open_queues_len].rdev = rdev;
+    g_posix_open_queues[g_posix_open_queues_len].close_pending = false;
+    g_posix_open_queues[g_posix_open_queues_len].attempt_gen = 0u;
+    g_posix_open_queues_len++;
+    pthread_mutex_unlock(&g_posix_qcoord_lock);
+    return 0;
+}
+
+static bool posix_qcoord_lookup_fd(int fd, dev_t *out_dev, dev_t *out_rdev)
+{
+    size_t i;
+    bool found = false;
+
+    pthread_mutex_lock(&g_posix_qcoord_lock);
+    for (i = 0u; i < g_posix_open_queues_len; ++i) {
+        if (g_posix_open_queues[i].fd == fd) {
+            if (out_dev)
+                *out_dev = g_posix_open_queues[i].dev;
+            if (out_rdev)
+                *out_rdev = g_posix_open_queues[i].rdev;
+            found = true;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_posix_qcoord_lock);
+    return found;
+}
+
+static int posix_qcoord_mark_close_pending(int fd, bool has_dev, dev_t dev, dev_t rdev)
+{
+    size_t i;
+
+    if (fd < 0)
+        return -EBADF;
+    pthread_mutex_lock(&g_posix_qcoord_lock);
+    for (i = 0u; i < g_posix_open_queues_len; ++i) {
+        if (g_posix_open_queues[i].fd == fd) {
+            g_posix_open_queues[i].close_pending = true;
+            g_posix_open_queues[i].attempt_gen = 0u;
+            pthread_mutex_unlock(&g_posix_qcoord_lock);
+            return 0;
+        }
+    }
+    if (has_dev) {
+        if (g_posix_open_queues_len == g_posix_open_queues_cap) {
+            size_t new_cap = (g_posix_open_queues_cap == 0u)
+                ? POSIX_QCOORD_INIT_CAP
+                : (g_posix_open_queues_cap * 2u);
+            posix_open_queue_entry_t *grown;
+            if (new_cap > SIZE_MAX / sizeof(posix_open_queue_entry_t)) {
+                pthread_mutex_unlock(&g_posix_qcoord_lock);
+                return -ENOMEM;
+            }
+            grown = (posix_open_queue_entry_t *)coord_realloc(
+                g_posix_open_queues, new_cap * sizeof(*grown));
+            if (!grown) {
+                pthread_mutex_unlock(&g_posix_qcoord_lock);
+                return -ENOMEM;
+            }
+            g_posix_open_queues = grown;
+            g_posix_open_queues_cap = new_cap;
+        }
+        g_posix_open_queues[g_posix_open_queues_len].fd = fd;
+        g_posix_open_queues[g_posix_open_queues_len].dev = dev;
+        g_posix_open_queues[g_posix_open_queues_len].rdev = rdev;
+        g_posix_open_queues[g_posix_open_queues_len].close_pending = true;
+        g_posix_open_queues[g_posix_open_queues_len].attempt_gen = 0u;
+        g_posix_open_queues_len++;
+        pthread_mutex_unlock(&g_posix_qcoord_lock);
+        return 0;
+    }
+    pthread_mutex_unlock(&g_posix_qcoord_lock);
+    return -ENOENT;
+}
+
+static uint32_t posix_qcoord_open_count_locked(dev_t dev, dev_t rdev)
+{
+    size_t i;
+    uint32_t cnt = 0u;
+
+    for (i = 0u; i < g_posix_open_queues_len; ++i) {
+        if (g_posix_open_queues[i].dev == dev &&
+            g_posix_open_queues[i].rdev == rdev) {
+            cnt++;
+        }
+    }
+    return cnt;
+}
+
+static uint32_t posix_qcoord_pending_close_count_locked(void)
+{
+    size_t i;
+    uint32_t cnt = 0u;
+
+    for (i = 0u; i < g_posix_open_queues_len; ++i) {
+        if (g_posix_open_queues[i].close_pending)
+            cnt++;
+    }
+    return cnt;
+}
+
+static int posix_qcoord_push_deferred_locked(const posix_deferred_reclaim_t *rec,
+                                             size_t *opt_reserved_budget)
+{
+    if (!rec)
+        return -EINVAL;
+
+    /*
+     * Invariant: g_posix_deferred_len + g_posix_deferred_reserved +
+     * g_posix_deferred_reclaim_reserved <= g_posix_deferred_cap.
+     */
+    if (opt_reserved_budget && *opt_reserved_budget > 0u && g_posix_deferred_reserved > 0u) {
+        /* Convert 1 pre-reserved slot directly into a live entry (zero allocation). */
+        if (!g_posix_deferred || g_posix_deferred_len >= g_posix_deferred_cap)
+            return -ENOMEM;
+        g_posix_deferred_reserved--;
+        (*opt_reserved_budget)--;
+        g_posix_deferred[g_posix_deferred_len++] = *rec;
+        return 0;
+    }
+
+    {
+        size_t total;
+        if (g_posix_deferred_reserved > SIZE_MAX - g_posix_deferred_reclaim_reserved)
+            return -ENOMEM;
+        total = g_posix_deferred_reserved + g_posix_deferred_reclaim_reserved;
+        if (g_posix_deferred_len > SIZE_MAX - total)
+            return -ENOMEM;
+        total += g_posix_deferred_len;
+        if (total >= g_posix_deferred_cap) {
+            int rc;
+            if (total == SIZE_MAX)
+                return -ENOMEM;
+            rc = posix_qcoord_ensure_deferred_cap_locked(total + 1u);
+            if (rc != 0)
+                return rc;
+        }
+    }
+    g_posix_deferred[g_posix_deferred_len++] = *rec;
+    return 0;
+}
+
+static void posix_qcoord_drain_batches(bool has_dev_filter,
+                                       dev_t dev,
+                                       dev_t rdev,
+                                       int *out_first_err)
+{
+    uint64_t my_gen;
+    int first_err = 0;
+
+    pthread_mutex_lock(&g_posix_qcoord_lock);
+    my_gen = ++g_posix_drain_gen;
+    pthread_mutex_unlock(&g_posix_qcoord_lock);
+
+    for (;;) {
+        posix_deferred_reclaim_t batch[32];
+        size_t batch_cnt = 0u;
+        size_t i;
+        xring_vdsp_coord_test_hooks_t hooks;
+
+        pthread_mutex_lock(&g_posix_qcoord_lock);
+        for (i = 0u; i < g_posix_deferred_len && batch_cnt < 32u; ) {
+            posix_deferred_reclaim_t *d = &g_posix_deferred[i];
+            bool dev_match = (!has_dev_filter ||
+                              (d->has_dev && d->dev == dev && d->rdev == rdev));
+            bool take = false;
+            if (dev_match && d->attempt_gen != my_gen) {
+                if (!d->vdsp_mapped) {
+                    take = true;
+                } else if (d->has_dev &&
+                           posix_qcoord_open_count_locked(d->dev, d->rdev) == 0u) {
+                    d->vdsp_mapped = false;
+                    d->iova = 0u;
+                    d->pil_bound = false;
+                    take = true;
+                } else if (d->cpu_mapped) {
+                    /* Safe to retry CPU munmap even while another queue fd holds VDSP mapping. */
+                    take = true;
+                }
+            }
+            if (take) {
+                d->attempt_gen = my_gen;
+                batch[batch_cnt++] = *d;
+                g_posix_deferred[i] = g_posix_deferred[g_posix_deferred_len - 1u];
+                g_posix_deferred_len--;
+            } else {
+                ++i;
+            }
+        }
+        /*
+         * B2: Atomically convert the removed batch_cnt slots into non-stealable
+         * reclaim_reserved capacity BEFORE unlocking so neither shrink nor concurrent
+         * submissions can consume our guaranteed re-insert slots.
+         */
+        g_posix_deferred_reclaim_reserved += batch_cnt;
+        pthread_mutex_unlock(&g_posix_qcoord_lock);
+
+        if (batch_cnt == 0u)
+            break;
+
+        coord_hooks_snapshot(&hooks);
+        if (hooks.on_posix_drain_unlocked_fn)
+            hooks.on_posix_drain_unlocked_fn(hooks.user_ctx, batch_cnt);
+
+        for (i = 0u; i < batch_cnt; ++i) {
+            posix_deferred_reclaim_t *d = &batch[i];
+            if (d->cpu_mapped && d->cpu_addr && d->size > 0u) {
+                int mrc = posix_munmap_fd(NULL, d->cpu_addr, (size_t)d->size);
+                if (mrc == 0) {
+                    d->cpu_mapped = false;
+                    d->cpu_addr = NULL;
+                } else if (first_err == 0) {
+                    first_err = mrc;
+                }
+            }
+            if (!d->cpu_mapped && !d->vdsp_mapped &&
+                d->owns_dmabuf_fd && d->dmabuf_fd >= 0) {
+                int cerr = 0;
+                int drc = posix_close_dmabuf_once(
+                    &d->dmabuf_fd, &d->owns_dmabuf_fd, &d->dmabuf_close_attempted,
+                    d->has_dmabuf_id, d->dmabuf_dev, d->dmabuf_ino, &cerr);
+                if (drc != 0) {
+                    d->dmabuf_close_err = cerr;
+                    if (first_err == 0)
+                        first_err = cerr;
+                }
+            }
+        }
+
+        /*
+         * B2: Re-insert any surviving records directly into the pre-reserved
+         * reclaim capacity with ZERO allocation (infallible), then release
+         * the batch's reclaim_reserved count in the same critical section.
+         */
+        pthread_mutex_lock(&g_posix_qcoord_lock);
+        for (i = 0u; i < batch_cnt; ++i) {
+            posix_deferred_reclaim_t *d = &batch[i];
+            if (d->vdsp_mapped || d->cpu_mapped ||
+                (d->owns_dmabuf_fd && d->dmabuf_fd >= 0)) {
+                if (d->vdsp_mapped && d->has_dev &&
+                    posix_qcoord_open_count_locked(d->dev, d->rdev) == 0u) {
+                    /* Last queue fd closed concurrently while munmap ran outside the lock. */
+                    d->vdsp_mapped = false;
+                    d->iova = 0u;
+                    d->pil_bound = false;
+                    d->attempt_gen = 0u;
+                }
+                if (g_posix_deferred != NULL && g_posix_deferred_len < g_posix_deferred_cap) {
+                    g_posix_deferred[g_posix_deferred_len++] = *d;
+                } else if (first_err == 0) {
+                    first_err = -ENOMEM;
+                }
+            }
+        }
+        if (batch_cnt >= g_posix_deferred_reclaim_reserved)
+            g_posix_deferred_reclaim_reserved = 0u;
+        else
+            g_posix_deferred_reclaim_reserved -= batch_cnt;
+        pthread_mutex_unlock(&g_posix_qcoord_lock);
+    }
+
+    pthread_mutex_lock(&g_posix_qcoord_lock);
+    posix_qcoord_maybe_shrink_locked();
+    pthread_mutex_unlock(&g_posix_qcoord_lock);
+
+    if (out_first_err && *out_first_err == 0 && first_err != 0)
+        *out_first_err = first_err;
+}
+
+static void posix_qcoord_on_close(int fd)
+{
+    size_t i;
+    bool matched = false;
+    bool should_drain = false;
+    dev_t dev = 0, rdev = 0;
+
+    pthread_mutex_lock(&g_posix_qcoord_lock);
+    for (i = 0u; i < g_posix_open_queues_len; ++i) {
+        if (g_posix_open_queues[i].fd == fd) {
+            dev = g_posix_open_queues[i].dev;
+            rdev = g_posix_open_queues[i].rdev;
+            g_posix_open_queues[i] = g_posix_open_queues[g_posix_open_queues_len - 1u];
+            g_posix_open_queues_len--;
+            matched = true;
+            break;
+        }
+    }
+    if (matched && posix_qcoord_open_count_locked(dev, rdev) == 0u)
+        should_drain = true;
+    if (!should_drain)
+        posix_qcoord_maybe_shrink_locked();
+    pthread_mutex_unlock(&g_posix_qcoord_lock);
+
+    if (should_drain)
+        posix_qcoord_drain_batches(true, dev, rdev, NULL);
+}
+
+static int posix_qcoord_stash_record(
+    bool has_dev,
+    dev_t dev,
+    dev_t rdev,
+    bool require_open_queue,
+    const xring_vdsp_dmabuf_map_t *map,
+    bool pil_bound,
+    uint32_t pil_func_id,
+    size_t *opt_reserved_budget,
+    bool *out_stashed)
+{
+    posix_deferred_reclaim_t rec;
+    int rc;
+
+    if (out_stashed)
+        *out_stashed = false;
+    if (!map)
+        return -EINVAL;
+
+    memset(&rec, 0, sizeof(rec));
+    rec.has_dev = has_dev;
+    rec.dev = dev;
+    rec.rdev = rdev;
+    rec.dmabuf_fd = map->dmabuf_close_attempted ? -1 : map->dmabuf_fd;
+    rec.owns_dmabuf_fd = map->dmabuf_close_attempted ? false : map->owns_dmabuf_fd;
+    rec.dmabuf_close_attempted = map->dmabuf_close_attempted;
+    rec.dmabuf_close_err = map->dmabuf_close_error;
+    rec.has_dmabuf_id = map->has_dmabuf_id;
+    rec.dmabuf_dev = map->dmabuf_dev;
+    rec.dmabuf_ino = map->dmabuf_ino;
+    rec.size = map->size;
+    rec.iova = map->iova;
+    rec.vdsp_mapped = map->vdsp_mapped;
+    rec.cpu_mapped = map->cpu_mapped;
+    rec.cpu_addr = map->cpu_addr;
+    rec.pil_bound = pil_bound;
+    rec.pil_func_id = pil_func_id;
+    rec.attempt_gen = 0u;
+
+    if (!rec.vdsp_mapped && !rec.cpu_mapped &&
+        (!rec.owns_dmabuf_fd || rec.dmabuf_fd < 0))
+        return 0;
+
+    pthread_mutex_lock(&g_posix_qcoord_lock);
+    if (require_open_queue && has_dev && posix_qcoord_open_count_locked(dev, rdev) == 0u) {
+        pthread_mutex_unlock(&g_posix_qcoord_lock);
+        return 0;
+    }
+    rc = posix_qcoord_push_deferred_locked(&rec, opt_reserved_budget);
+    if (rc == 0 && out_stashed)
+        *out_stashed = true;
+    pthread_mutex_unlock(&g_posix_qcoord_lock);
+    return rc;
+}
+
+static int posix_qcoord_retry_all(uint32_t *opt_remaining)
+{
+    uint64_t my_gen;
+    int first_err = 0;
+    uint32_t rem = 0u;
+
+    pthread_mutex_lock(&g_posix_qcoord_lock);
+    my_gen = ++g_posix_drain_gen;
+    pthread_mutex_unlock(&g_posix_qcoord_lock);
+
+    /* Phase A: Retry closing any POSIX queue fds whose earlier close() failed. */
+    for (;;) {
+        posix_open_queue_entry_t qbatch[32];
+        size_t qcnt = 0u;
+        size_t i;
+
+        pthread_mutex_lock(&g_posix_qcoord_lock);
+        for (i = 0u; i < g_posix_open_queues_len && qcnt < 32u; ++i) {
+            if (g_posix_open_queues[i].close_pending &&
+                g_posix_open_queues[i].attempt_gen != my_gen) {
+                g_posix_open_queues[i].attempt_gen = my_gen;
+                qbatch[qcnt++] = g_posix_open_queues[i];
+            }
+        }
+        pthread_mutex_unlock(&g_posix_qcoord_lock);
+
+        if (qcnt == 0u)
+            break;
+
+        for (i = 0u; i < qcnt; ++i) {
+            struct stat st;
+            bool remove_entry = false;
+            memset(&st, 0, sizeof(st));
+            errno = 0;
+            if (fstat(qbatch[i].fd, &st) == 0 && S_ISCHR(st.st_mode) &&
+                st.st_dev == qbatch[i].dev && st.st_rdev == qbatch[i].rdev) {
+                errno = 0;
+                if (close(qbatch[i].fd) == 0) {
+                    remove_entry = true;
+                } else {
+                    int cerr = (errno > 0) ? -errno : -EIO;
+                    if (first_err == 0)
+                        first_err = cerr;
+                }
+            } else {
+                /*
+                 * On Linux, an earlier failed close() may already have released the fd
+                 * slot (EBADF or reassigned to an unrelated inode): never close a reused fd.
+                 */
+                remove_entry = true;
+            }
+            if (remove_entry) {
+                size_t k;
+                pthread_mutex_lock(&g_posix_qcoord_lock);
+                for (k = 0u; k < g_posix_open_queues_len; ++k) {
+                    if (g_posix_open_queues[k].fd == qbatch[i].fd &&
+                        g_posix_open_queues[k].close_pending) {
+                        g_posix_open_queues[k] = g_posix_open_queues[g_posix_open_queues_len - 1u];
+                        g_posix_open_queues_len--;
+                        break;
+                    }
+                }
+                pthread_mutex_unlock(&g_posix_qcoord_lock);
+            }
+        }
+    }
+
+    /* Phase B: Drain all retryable deferred/residual DMA-BUF records. */
+    posix_qcoord_drain_batches(false, 0, 0, &first_err);
+
+    pthread_mutex_lock(&g_posix_qcoord_lock);
+    posix_qcoord_maybe_shrink_locked();
+    rem = (uint32_t)g_posix_deferred_len + posix_qcoord_pending_close_count_locked();
+    pthread_mutex_unlock(&g_posix_qcoord_lock);
+
+    if (opt_remaining)
+        *opt_remaining = rem;
+    return first_err;
+}
+
+static bool dev_ops_match(const xring_vdsp_dev_ops_t *a, const xring_vdsp_dev_ops_t *b)
+{
+    if (!a || !b)
+        return false;
+    return (a->user_ctx == b->user_ctx &&
+            a->open_chr_fn == b->open_chr_fn &&
+            a->close_fn == b->close_fn &&
+            a->ioctl_fn == b->ioctl_fn &&
+            a->mmap_fn == b->mmap_fn &&
+            a->munmap_fn == b->munmap_fn);
+}
+
+static void custom_cleanup_maybe_shrink_locked(void)
+{
+    if (g_custom_cleanup_len == 0u &&
+        g_custom_cleanup_reserved == 0u &&
+        g_custom_cleanup_reclaim_reserved == 0u &&
+        g_custom_cleanup != NULL) {
+        free(g_custom_cleanup);
+        g_custom_cleanup = NULL;
+        g_custom_cleanup_cap = 0u;
+    }
+}
+
+static int custom_cleanup_ensure_cap_locked(size_t needed)
+{
+    size_t new_cap;
+    custom_pending_cleanup_t *grown;
+
+    if (needed <= g_custom_cleanup_cap)
+        return 0;
+    new_cap = (g_custom_cleanup_cap == 0u) ? 16u : g_custom_cleanup_cap;
+    while (new_cap < needed) {
+        if (new_cap > SIZE_MAX / 2u) {
+            new_cap = needed;
+            break;
+        }
+        new_cap *= 2u;
+    }
+    if (new_cap > SIZE_MAX / sizeof(*grown))
+        return -ENOMEM;
+    grown = (custom_pending_cleanup_t *)coord_realloc(g_custom_cleanup, new_cap * sizeof(*grown));
+    if (!grown)
+        return -ENOMEM;
+    g_custom_cleanup = grown;
+    g_custom_cleanup_cap = new_cap;
+    return 0;
+}
+
+static int custom_cleanup_reserve(size_t count)
+{
+    size_t in_use;
+    int rc;
+
+    if (count == 0u)
+        return 0;
+    pthread_mutex_lock(&g_custom_cleanup_lock);
+    if (g_custom_cleanup_reserved > SIZE_MAX - g_custom_cleanup_reclaim_reserved) {
+        pthread_mutex_unlock(&g_custom_cleanup_lock);
+        return -ENOMEM;
+    }
+    in_use = g_custom_cleanup_reserved + g_custom_cleanup_reclaim_reserved;
+    if (g_custom_cleanup_len > SIZE_MAX - in_use || count > SIZE_MAX - (in_use + g_custom_cleanup_len)) {
+        pthread_mutex_unlock(&g_custom_cleanup_lock);
+        return -ENOMEM;
+    }
+    rc = custom_cleanup_ensure_cap_locked(in_use + g_custom_cleanup_len + count);
+    if (rc == 0)
+        g_custom_cleanup_reserved += count;
+    pthread_mutex_unlock(&g_custom_cleanup_lock);
+    return rc;
+}
+
+static void custom_cleanup_unreserve(size_t count)
+{
+    if (count == 0u)
+        return;
+    pthread_mutex_lock(&g_custom_cleanup_lock);
+    if (count >= g_custom_cleanup_reserved)
+        g_custom_cleanup_reserved = 0u;
+    else
+        g_custom_cleanup_reserved -= count;
+    custom_cleanup_maybe_shrink_locked();
+    pthread_mutex_unlock(&g_custom_cleanup_lock);
+}
+
+static int custom_cleanup_push_locked(const custom_pending_cleanup_t *rec,
+                                      size_t *opt_reserved_budget)
+{
+    if (!rec)
+        return -EINVAL;
+    if (opt_reserved_budget && *opt_reserved_budget > 0u && g_custom_cleanup_reserved > 0u) {
+        if (!g_custom_cleanup || g_custom_cleanup_len >= g_custom_cleanup_cap)
+            return -ENOMEM;
+        g_custom_cleanup_reserved--;
+        (*opt_reserved_budget)--;
+        g_custom_cleanup[g_custom_cleanup_len++] = *rec;
+        return 0;
+    }
+    {
+        size_t total;
+        if (g_custom_cleanup_reserved > SIZE_MAX - g_custom_cleanup_reclaim_reserved)
+            return -ENOMEM;
+        total = g_custom_cleanup_reserved + g_custom_cleanup_reclaim_reserved;
+        if (g_custom_cleanup_len > SIZE_MAX - total)
+            return -ENOMEM;
+        total += g_custom_cleanup_len;
+        if (total >= g_custom_cleanup_cap) {
+            int rc;
+            if (total == SIZE_MAX)
+                return -ENOMEM;
+            rc = custom_cleanup_ensure_cap_locked(total + 1u);
+            if (rc != 0)
+                return rc;
+        }
+    }
+    g_custom_cleanup[g_custom_cleanup_len++] = *rec;
+    return 0;
+}
+
+static int custom_cleanup_stash_queue_fd(const xring_vdsp_dev_ops_t *ops,
+                                         int xvp_fd,
+                                         size_t *opt_reserved_budget)
+{
+    custom_pending_cleanup_t rec;
+    size_t i;
+    int rc;
+
+    if (!ops || xvp_fd < 0)
+        return -EINVAL;
+    memset(&rec, 0, sizeof(rec));
+    rec.ops = *ops;
+    rec.is_queue_fd = true;
+    rec.xvp_fd = xvp_fd;
+    rec.dmabuf_fd = -1;
+
+    pthread_mutex_lock(&g_custom_cleanup_lock);
+    for (i = 0u; i < g_custom_cleanup_len; ++i) {
+        if (g_custom_cleanup[i].is_queue_fd &&
+            g_custom_cleanup[i].xvp_fd == xvp_fd &&
+            dev_ops_match(&g_custom_cleanup[i].ops, ops)) {
+            pthread_mutex_unlock(&g_custom_cleanup_lock);
+            return 0;
+        }
+    }
+    rc = custom_cleanup_push_locked(&rec, opt_reserved_budget);
+    pthread_mutex_unlock(&g_custom_cleanup_lock);
+    return rc;
+}
+
+static int custom_cleanup_stash_map(
+    const xring_vdsp_dev_ops_t *ops,
+    const xring_vdsp_dmabuf_map_t *map,
+    int xvp_fd,
+    bool pil_bound,
+    uint32_t pil_func_id,
+    size_t *opt_reserved_budget)
+{
+    custom_pending_cleanup_t rec;
+    int rc;
+
+    if (!ops || !map)
+        return -EINVAL;
+    memset(&rec, 0, sizeof(rec));
+    rec.ops = *ops;
+    rec.is_queue_fd = false;
+    rec.xvp_fd = xvp_fd;
+    rec.dmabuf_fd = map->dmabuf_fd;
+    rec.owns_dmabuf_fd = map->owns_dmabuf_fd;
+    rec.size = map->size;
+    rec.mem_type = map->mem_type;
+    rec.iova = map->iova;
+    rec.vdsp_mapped = map->vdsp_mapped;
+    rec.cpu_mapped = map->cpu_mapped;
+    rec.cpu_addr = map->cpu_addr;
+    rec.pil_bound = pil_bound;
+    rec.pil_func_id = pil_func_id;
+
+    pthread_mutex_lock(&g_custom_cleanup_lock);
+    rc = custom_cleanup_push_locked(&rec, opt_reserved_budget);
+    pthread_mutex_unlock(&g_custom_cleanup_lock);
+    return rc;
+}
+
+static uint32_t custom_cleanup_count(const xring_vdsp_dev_ops_t *ops)
+{
+    size_t i;
+    uint32_t cnt = 0u;
+
+    if (!ops)
+        return 0u;
+    pthread_mutex_lock(&g_custom_cleanup_lock);
+    for (i = 0u; i < g_custom_cleanup_len; ++i) {
+        if (dev_ops_match(&g_custom_cleanup[i].ops, ops))
+            cnt++;
+    }
+    pthread_mutex_unlock(&g_custom_cleanup_lock);
+    return cnt;
+}
+
+static int custom_cleanup_retry(const xring_vdsp_dev_ops_t *ops, uint32_t *opt_remaining)
+{
+    uint64_t my_gen;
+    int first_err = 0;
+    size_t i;
+    uint32_t open_q_rem = 0u;
+    uint32_t rem = 0u;
+
+    if (!ops)
+        return -EINVAL;
+
+    pthread_mutex_lock(&g_custom_cleanup_lock);
+    my_gen = ++g_custom_drain_gen;
+    pthread_mutex_unlock(&g_custom_cleanup_lock);
+
+    /* Phase A: Retry failed queue fd closes first so queue_release can run. */
+    for (;;) {
+        custom_pending_cleanup_t batch[16];
+        bool keep[16];
+        size_t bcnt = 0u;
+
+        pthread_mutex_lock(&g_custom_cleanup_lock);
+        for (i = 0u; i < g_custom_cleanup_len && bcnt < 16u; ) {
+            if (g_custom_cleanup[i].is_queue_fd &&
+                g_custom_cleanup[i].attempt_gen != my_gen &&
+                dev_ops_match(&g_custom_cleanup[i].ops, ops)) {
+                g_custom_cleanup[i].attempt_gen = my_gen;
+                batch[bcnt] = g_custom_cleanup[i];
+                keep[bcnt] = false;
+                bcnt++;
+                g_custom_cleanup[i] = g_custom_cleanup[g_custom_cleanup_len - 1u];
+                g_custom_cleanup_len--;
+            } else {
+                ++i;
+            }
+        }
+        g_custom_cleanup_reclaim_reserved += bcnt;
+        pthread_mutex_unlock(&g_custom_cleanup_lock);
+
+        if (bcnt == 0u)
+            break;
+
+        for (i = 0u; i < bcnt; ++i) {
+            int crc = ops->close_fn
+                ? ops->close_fn(ops->user_ctx, batch[i].xvp_fd)
+                : -EINVAL;
+            if (crc != 0) {
+                int err = (crc < 0) ? crc : -EPROTO;
+                if (first_err == 0)
+                    first_err = err;
+                if (err != -EBADF)
+                    keep[i] = true;
+            }
+        }
+
+        pthread_mutex_lock(&g_custom_cleanup_lock);
+        for (i = 0u; i < bcnt; ++i) {
+            if (keep[i]) {
+                if (g_custom_cleanup != NULL && g_custom_cleanup_len < g_custom_cleanup_cap) {
+                    g_custom_cleanup[g_custom_cleanup_len++] = batch[i];
+                } else if (first_err == 0) {
+                    first_err = -ENOMEM;
+                }
+            }
+        }
+        if (bcnt >= g_custom_cleanup_reclaim_reserved)
+            g_custom_cleanup_reclaim_reserved = 0u;
+        else
+            g_custom_cleanup_reclaim_reserved -= bcnt;
+        pthread_mutex_unlock(&g_custom_cleanup_lock);
+    }
+
+    pthread_mutex_lock(&g_custom_cleanup_lock);
+    for (i = 0u; i < g_custom_cleanup_len; ++i) {
+        if (g_custom_cleanup[i].is_queue_fd &&
+            dev_ops_match(&g_custom_cleanup[i].ops, ops)) {
+            open_q_rem++;
+        }
+    }
+    pthread_mutex_unlock(&g_custom_cleanup_lock);
+
+    /* Phase B: Retry surviving map munmap / dmabuf close entries. */
+    for (;;) {
+        custom_pending_cleanup_t batch[16];
+        size_t bcnt = 0u;
+
+        pthread_mutex_lock(&g_custom_cleanup_lock);
+        for (i = 0u; i < g_custom_cleanup_len && bcnt < 16u; ) {
+            if (!g_custom_cleanup[i].is_queue_fd &&
+                g_custom_cleanup[i].attempt_gen != my_gen &&
+                dev_ops_match(&g_custom_cleanup[i].ops, ops)) {
+                g_custom_cleanup[i].attempt_gen = my_gen;
+                batch[bcnt++] = g_custom_cleanup[i];
+                g_custom_cleanup[i] = g_custom_cleanup[g_custom_cleanup_len - 1u];
+                g_custom_cleanup_len--;
+            } else {
+                ++i;
+            }
+        }
+        g_custom_cleanup_reclaim_reserved += bcnt;
+        pthread_mutex_unlock(&g_custom_cleanup_lock);
+
+        if (bcnt == 0u)
+            break;
+
+        for (i = 0u; i < bcnt; ++i) {
+            custom_pending_cleanup_t *e = &batch[i];
+            if (e->vdsp_mapped && open_q_rem == 0u) {
+                e->vdsp_mapped = false;
+                e->iova = 0u;
+                e->pil_bound = false;
+            }
+            if (e->cpu_mapped && e->cpu_addr && e->size > 0u) {
+                int mrc = ops->munmap_fn
+                    ? ops->munmap_fn(ops->user_ctx, e->cpu_addr, (size_t)e->size)
+                    : -EINVAL;
+                if (mrc == 0) {
+                    e->cpu_mapped = false;
+                    e->cpu_addr = NULL;
+                } else {
+                    int err = (mrc < 0) ? mrc : -EPROTO;
+                    if (first_err == 0)
+                        first_err = err;
+                }
+            }
+            if (!e->cpu_mapped && !e->vdsp_mapped &&
+                e->owns_dmabuf_fd && e->dmabuf_fd >= 0) {
+                int drc = ops->close_fn
+                    ? ops->close_fn(ops->user_ctx, e->dmabuf_fd)
+                    : -EINVAL;
+                if (drc == 0) {
+                    e->dmabuf_fd = -1;
+                    e->owns_dmabuf_fd = false;
+                } else {
+                    int err = (drc < 0) ? drc : -EPROTO;
+                    if (first_err == 0)
+                        first_err = err;
+                    if (err == -EBADF) {
+                        e->dmabuf_fd = -1;
+                        e->owns_dmabuf_fd = false;
+                    }
+                }
+            }
+        }
+
+        pthread_mutex_lock(&g_custom_cleanup_lock);
+        for (i = 0u; i < bcnt; ++i) {
+            custom_pending_cleanup_t *e = &batch[i];
+            if (e->vdsp_mapped || e->cpu_mapped ||
+                (e->owns_dmabuf_fd && e->dmabuf_fd >= 0)) {
+                if (g_custom_cleanup != NULL && g_custom_cleanup_len < g_custom_cleanup_cap) {
+                    g_custom_cleanup[g_custom_cleanup_len++] = *e;
+                } else if (first_err == 0) {
+                    first_err = -ENOMEM;
+                }
+            }
+        }
+        if (bcnt >= g_custom_cleanup_reclaim_reserved)
+            g_custom_cleanup_reclaim_reserved = 0u;
+        else
+            g_custom_cleanup_reclaim_reserved -= bcnt;
+        pthread_mutex_unlock(&g_custom_cleanup_lock);
+    }
+
+    pthread_mutex_lock(&g_custom_cleanup_lock);
+    custom_cleanup_maybe_shrink_locked();
+    for (i = 0u; i < g_custom_cleanup_len; ++i) {
+        if (dev_ops_match(&g_custom_cleanup[i].ops, ops))
+            rem++;
+    }
+    pthread_mutex_unlock(&g_custom_cleanup_lock);
+
+    if (opt_remaining)
+        *opt_remaining = rem;
+    return first_err;
+}
 
 static size_t dev_page_size(void)
 {
@@ -752,6 +1958,14 @@ static int posix_open_chardev_ex(const char *path,
     }
     if (opt_info)
         fill_node_info_from_stat(&st2, opt_info);
+    if ((((uint32_t)open_flags & XRING_VDSP_LINUX_O_ACCMODE) == (uint32_t)O_RDWR) &&
+        !path_is_mdr_node(path)) {
+        int trc = posix_qcoord_track_open(fd, st2.st_dev, st2.st_rdev);
+        if (trc != 0) {
+            (void)close(fd);
+            return trc;
+        }
+    }
     return fd;
 }
 
@@ -770,6 +1984,7 @@ static int posix_close_fd(void *ctx, int fd)
     errno = 0;
     if (close(fd) != 0)
         return (errno > 0) ? -errno : -EIO;
+    posix_qcoord_on_close(fd);
     return 0;
 }
 
@@ -954,6 +2169,65 @@ static mock_dmabuf_slot_t *mock_find_iova_slot(mock_runtime_state_t *rt,
     return NULL;
 }
 
+static int mock_register_pil_slot_locked(
+    xring_vdsp_mock_xvp_dev_t *m,
+    mock_runtime_state_t *rt,
+    const struct xring_vdsp_xvp_cmd *cmd,
+    uint32_t *out_fid)
+{
+    const struct xring_vdsp_xvp_buffer *bd;
+    mock_dmabuf_slot_t *bs;
+    xring_vdsp_xtlib_info_t xt;
+    uint32_t half_sz, pi, free_idx = MOCK_PIL_SLOTS;
+    const uint8_t *elf_ptr;
+    uint32_t fid;
+    size_t ncopy;
+
+    if (!m || !rt || !cmd || cmd->buffer_num < 1u)
+        return -EINVAL;
+    bd = &cmd->buffer[0];
+    bs = mock_find_iova_slot(rt, bd->addr, bd->size);
+    if (!bs || !bs->backing || bd->flag != XRING_VDSP_SRAM_BUF_FLAG_INOUT ||
+        bd->size < 104u) {
+        m->pil_xtlib_rejects++;
+        return -EBADMSG;
+    }
+    mock_audit_dmabuf_tail_guard(m, bs, bd->addr, bd->size);
+    half_sz = bd->size >> 1;
+    elf_ptr = bs->backing + (bd->addr - bs->iova);
+    if (xring_vdsp_elf_check_sram_xtlib_compat(elf_ptr, (size_t)half_sz, &xt, NULL, 0u) != 0 ||
+        (uint64_t)xt.worst_code_bytes + (uint64_t)xt.worst_data_bytes > (uint64_t)half_sz) {
+        m->pil_xtlib_rejects++;
+        return -EBADMSG;
+    }
+    for (pi = 0u; pi < MOCK_PIL_SLOTS; ++pi) {
+        if (!rt->pils[pi].in_use) {
+            free_idx = pi;
+            break;
+        }
+    }
+    if (free_idx >= MOCK_PIL_SLOTS)
+        return -ENOSPC;
+
+    fid = XRING_VDSP_PIL_CUSTOM_ID_BASE + free_idx;
+    ncopy = cmd->in_data_size;
+    if (ncopy >= sizeof(rt->pils[free_idx].entry_name))
+        ncopy = sizeof(rt->pils[free_idx].entry_name) - 1u;
+    memset(&rt->pils[free_idx], 0, sizeof(rt->pils[free_idx]));
+    rt->pils[free_idx].in_use = true;
+    rt->pils[free_idx].func_id = fid;
+    rt->pils[free_idx].pil_iova = bd->addr;
+    rt->pils[free_idx].pil_buf_bytes = bd->size;
+    if (ncopy > 0u)
+        memcpy(rt->pils[free_idx].entry_name, cmd->in_data, ncopy);
+    rt->pils[free_idx].entry_name[ncopy] = '\0';
+    m->loaded_pil_slots++;
+    m->pil_register_calls++;
+    if (out_fid)
+        *out_fid = fid;
+    return 0;
+}
+
 static int mock_alloc_slot(uint64_t *mask, int base)
 {
     uint32_t slot;
@@ -1128,6 +2402,133 @@ static int mock_open_chr(void *ctx, const char *path,
     return mock_open_chr_ex((xring_vdsp_mock_xvp_dev_t *)ctx, path, false, opt_info);
 }
 
+static int mock_close_dmabuf_slot_locked(xring_vdsp_mock_xvp_dev_t *m,
+                                         mock_runtime_state_t *rt,
+                                         int fd)
+{
+    uint32_t idx;
+    mock_dmabuf_slot_t *s;
+
+    if (!mock_has_slot(m->dmabuf_fd_mask, fd, MOCK_FD_DMABUF_BASE))
+        return -EBADF;
+    if (m->inject_close_dmabuf_err != 0)
+        return m->inject_close_dmabuf_err;
+    (void)mock_free_slot(&m->dmabuf_fd_mask, fd, MOCK_FD_DMABUF_BASE);
+    idx = (uint32_t)(fd - MOCK_FD_DMABUF_BASE);
+    s = &rt->dmabufs[idx];
+    if (s->vdsp_mapped)
+        m->close_while_mapped_violations++;
+    if (s->cpu_mapped)
+        m->close_while_cpu_mapped_violations++;
+    s->fd_open = false;
+    m->open_dmabuf_fds--;
+    /* Preserve size/backing/vdsp_mapped while cpu_mapped or kernel refcount remains live. */
+    mock_dmabuf_maybe_reclaim(s);
+    return 0;
+}
+
+static int mock_munmap_addr_locked(xring_vdsp_mock_xvp_dev_t *m,
+                                   mock_runtime_state_t *rt,
+                                   void *addr,
+                                   size_t len)
+{
+    uint32_t i;
+
+    if (m->inject_munmap_err != 0)
+        return m->inject_munmap_err;
+    for (i = 0u; i < MOCK_FD_SLOTS; ++i) {
+        mock_dmabuf_slot_t *s = &rt->dmabufs[i];
+        if (s->cpu_mapped && s->backing == (uint8_t *)addr && (size_t)s->size == len) {
+            s->cpu_mapped = false;
+            m->cpu_mapped_dmabufs--;
+            mock_dmabuf_maybe_reclaim(s);
+            return 0;
+        }
+    }
+    return -EINVAL;
+}
+
+static void mock_drain_deferred_locked(xring_vdsp_mock_xvp_dev_t *m,
+                                       mock_runtime_state_t *rt,
+                                       int *out_first_err)
+{
+    uint32_t i;
+
+    for (i = 0u; i < MOCK_FD_SLOTS; ++i) {
+        mock_deferred_reclaim_t *d = &rt->deferred[i];
+        if (!d->in_use)
+            continue;
+        if (d->vdsp_mapped && m->open_queue_fds == 0) {
+            d->vdsp_mapped = false;
+            d->iova = 0u;
+            d->pil_bound = false;
+        }
+        if (d->cpu_mapped && d->cpu_addr && d->size > 0u) {
+            int mrc = mock_munmap_addr_locked(m, rt, d->cpu_addr, (size_t)d->size);
+            if (mrc == 0) {
+                d->cpu_mapped = false;
+                d->cpu_addr = NULL;
+            } else if (out_first_err && *out_first_err == 0) {
+                *out_first_err = (mrc < 0) ? mrc : -EPROTO;
+            }
+        }
+        if (!d->cpu_mapped && !d->vdsp_mapped &&
+            d->owns_dmabuf_fd && d->dmabuf_fd >= 0) {
+            int drc = mock_close_dmabuf_slot_locked(m, rt, d->dmabuf_fd);
+            if (drc == 0) {
+                m->close_calls++;
+                d->dmabuf_fd = -1;
+                d->owns_dmabuf_fd = false;
+            } else if (out_first_err && *out_first_err == 0) {
+                *out_first_err = (drc < 0) ? drc : -EPROTO;
+            }
+        }
+        if (!d->cpu_mapped && !d->vdsp_mapped &&
+            (!d->owns_dmabuf_fd || d->dmabuf_fd < 0)) {
+            memset(d, 0, sizeof(*d));
+            if (m->deferred_reclaim_pending > 0)
+                m->deferred_reclaim_pending--;
+            m->deferred_reclaim_completed++;
+        }
+    }
+}
+
+static void mock_queue_release_locked(xring_vdsp_mock_xvp_dev_t *m,
+                                      mock_runtime_state_t *rt,
+                                      int *out_first_err)
+{
+    uint32_t i;
+
+    for (i = 0u; i < MOCK_TASK_SLOTS; ++i) {
+        if (rt->tasks[i].in_use) {
+            rt->tasks[i].in_use = false;
+            rt->tasks[i].fw_hung = false;
+            m->active_tasks--;
+            m->kernel_release_cleared_tasks++;
+        }
+    }
+    for (i = 0u; i < MOCK_PIL_SLOTS; ++i) {
+        if (rt->pils[i].in_use) {
+            memset(&rt->pils[i], 0, sizeof(rt->pils[i]));
+            m->kernel_release_unloaded_pils++;
+        }
+    }
+    m->loaded_pil_slots = 0;
+    for (i = 0u; i < MOCK_FD_SLOTS; ++i) {
+        mock_dmabuf_slot_t *s = &rt->dmabufs[i];
+        if (s->vdsp_mapped) {
+            s->vdsp_mapped = false;
+            s->iova = 0u;
+            s->write_sync_open = false;
+            s->read_sync_open = false;
+            m->mapped_dmabufs--;
+            m->kernel_release_unmaps++;
+            mock_dmabuf_maybe_reclaim(s);
+        }
+    }
+    mock_drain_deferred_locked(m, rt, out_first_err);
+}
+
 static int mock_close_fd(void *ctx, int fd)
 {
     xring_vdsp_mock_xvp_dev_t *m = (xring_vdsp_mock_xvp_dev_t *)ctx;
@@ -1139,41 +2540,22 @@ static int mock_close_fd(void *ctx, int fd)
 
     pthread_mutex_lock(&m->lock);
     m->close_calls++;
-    if (mock_free_slot(&m->queue_fd_mask, fd, MOCK_FD_QUEUE_BASE)) {
+    if (mock_has_slot(m->queue_fd_mask, fd, MOCK_FD_QUEUE_BASE)) {
+        if (m->inject_close_queue_err != 0) {
+            int err = m->inject_close_queue_err;
+            pthread_mutex_unlock(&m->lock);
+            return err;
+        }
+        (void)mock_free_slot(&m->queue_fd_mask, fd, MOCK_FD_QUEUE_BASE);
+        (void)mock_free_slot(&rt->pending_close_queue_fd_mask, fd, MOCK_FD_QUEUE_BASE);
         m->open_queue_fds--;
         /*
          * Mirror OS4 hpc_xrp_task.ko queue_release(): when open_count drops to 0,
          * kernel drains priority queues, resets VDSP core, and runs xvp_dma_buf_unmap_all().
+         * Only after confirmed underlying release do retained deferred reclamation records drain.
          */
-        if (m->open_queue_fds == 0) {
-            uint32_t i;
-            for (i = 0u; i < MOCK_TASK_SLOTS; ++i) {
-                if (rt->tasks[i].in_use) {
-                    rt->tasks[i].in_use = false;
-                    rt->tasks[i].fw_hung = false;
-                    m->active_tasks--;
-                    m->kernel_release_cleared_tasks++;
-                }
-            }
-            for (i = 0u; i < MOCK_PIL_SLOTS; ++i) {
-                if (rt->pils[i].in_use) {
-                    memset(&rt->pils[i], 0, sizeof(rt->pils[i]));
-                }
-            }
-            m->loaded_pil_slots = 0;
-            for (i = 0u; i < MOCK_FD_SLOTS; ++i) {
-                mock_dmabuf_slot_t *s = &rt->dmabufs[i];
-                if (s->vdsp_mapped) {
-                    s->vdsp_mapped = false;
-                    s->iova = 0u;
-                    s->write_sync_open = false;
-                    s->read_sync_open = false;
-                    m->mapped_dmabufs--;
-                    m->kernel_release_unmaps++;
-                    mock_dmabuf_maybe_reclaim(s);
-                }
-            }
-        }
+        if (m->open_queue_fds == 0)
+            mock_queue_release_locked(m, rt, NULL);
         pthread_mutex_unlock(&m->lock);
         return 0;
     }
@@ -1187,19 +2569,10 @@ static int mock_close_fd(void *ctx, int fd)
         pthread_mutex_unlock(&m->lock);
         return 0;
     }
-    if (mock_free_slot(&m->dmabuf_fd_mask, fd, MOCK_FD_DMABUF_BASE)) {
-        uint32_t idx = (uint32_t)(fd - MOCK_FD_DMABUF_BASE);
-        mock_dmabuf_slot_t *s = &rt->dmabufs[idx];
-        if (s->vdsp_mapped)
-            m->close_while_mapped_violations++;
-        if (s->cpu_mapped)
-            m->close_while_cpu_mapped_violations++;
-        s->fd_open = false;
-        m->open_dmabuf_fds--;
-        /* Preserve size/backing/vdsp_mapped while cpu_mapped or kernel refcount remains live. */
-        mock_dmabuf_maybe_reclaim(s);
+    if (mock_has_slot(m->dmabuf_fd_mask, fd, MOCK_FD_DMABUF_BASE)) {
+        int drc = mock_close_dmabuf_slot_locked(m, rt, fd);
         pthread_mutex_unlock(&m->lock);
-        return 0;
+        return drc;
     }
     pthread_mutex_unlock(&m->lock);
     return -EBADF;
@@ -1251,25 +2624,16 @@ static int mock_munmap_fd(void *ctx, void *addr, size_t len)
 {
     xring_vdsp_mock_xvp_dev_t *m = (xring_vdsp_mock_xvp_dev_t *)ctx;
     mock_runtime_state_t *rt;
-    uint32_t i;
+    int rc;
 
     if (!m || !m->initialized || !m->runtime_state || !addr || len == 0u)
         return -EINVAL;
     rt = (mock_runtime_state_t *)m->runtime_state;
 
     pthread_mutex_lock(&m->lock);
-    for (i = 0u; i < MOCK_FD_SLOTS; ++i) {
-        mock_dmabuf_slot_t *s = &rt->dmabufs[i];
-        if (s->cpu_mapped && s->backing == (uint8_t *)addr && (size_t)s->size == len) {
-            s->cpu_mapped = false;
-            m->cpu_mapped_dmabufs--;
-            mock_dmabuf_maybe_reclaim(s);
-            pthread_mutex_unlock(&m->lock);
-            return 0;
-        }
-    }
+    rc = mock_munmap_addr_locked(m, rt, addr, len);
     pthread_mutex_unlock(&m->lock);
-    return -EINVAL;
+    return rc;
 }
 
 static int mock_ioctl_fd(void *ctx, int fd, uint32_t req, void *arg)
@@ -1351,7 +2715,8 @@ static int mock_ioctl_fd(void *ctx, int fd, uint32_t req, void *arg)
                 for (slot = 0u; slot < MOCK_FD_SLOTS; ++slot) {
                     uint64_t bit = (UINT64_C(1) << slot);
                     if ((m->dmabuf_fd_mask & bit) == 0u &&
-                        !mock_dmabuf_slot_busy(&rt->dmabufs[slot])) {
+                        !mock_dmabuf_slot_busy(&rt->dmabufs[slot]) &&
+                        !rt->deferred[slot].in_use) {
                         m->dmabuf_fd_mask |= bit;
                         dmabuf_fd = MOCK_FD_DMABUF_BASE + (int)slot;
                         break;
@@ -1529,8 +2894,9 @@ static int mock_ioctl_fd(void *ctx, int fd, uint32_t req, void *arg)
     case XRING_VDSP_IOC_UNMAP: {
         const struct xring_vdsp_xvp_memmap_info *info =
             (const struct xring_vdsp_xvp_memmap_info *)arg;
-        if (m->inject_unmap_err != 0) {
-            if (info && info->fd == -1 && info->size == 0)
+        bool is_probe = (info != NULL && info->fd == -1 && info->size == 0);
+        if (m->inject_unmap_err != 0 && !(is_probe && m->inject_unmap_skip_probe)) {
+            if (is_probe)
                 m->unmap_probe_calls++;
             else
                 m->unmap_calls++;
@@ -1549,6 +2915,19 @@ static int mock_ioctl_fd(void *ctx, int fd, uint32_t req, void *arg)
                 if (s->fd_open && s->vdsp_mapped && info->size > 0 &&
                     (uint32_t)info->size == s->size &&
                     pthread_equal(s->map_owner, pthread_self())) {
+                    uint32_t pi;
+                    uint64_t s0 = (uint64_t)s->iova;
+                    uint64_t s1 = s0 + (uint64_t)s->size;
+                    for (pi = 0u; pi < MOCK_PIL_SLOTS; ++pi) {
+                        if (rt->pils[pi].in_use) {
+                            uint64_t p0 = (uint64_t)rt->pils[pi].pil_iova;
+                            uint64_t p1 = p0 + (uint64_t)rt->pils[pi].pil_buf_bytes;
+                            if (p0 < s1 && s0 < p1) {
+                                m->unmap_while_pil_loaded_violations++;
+                                break;
+                            }
+                        }
+                    }
                     s->vdsp_mapped = false;
                     s->iova = 0u;
                     s->write_sync_open = false;
@@ -1660,6 +3039,31 @@ static int mock_ioctl_fd(void *ctx, int fd, uint32_t req, void *arg)
             rc = -ENOMEM;
             break;
         }
+        if (m->inject_zero_msg_id_enqueued) {
+            /*
+             * B1 simulation: kernel accepted the task into the live queue (and
+             * for 0x31 PIL registration, firmware registered the PIL slot), yet
+             * returned rc == 0 with a bogus msg_id == 0 to userspace.
+             */
+            rt->next_msg_id++;
+            if (rt->next_msg_id == 0u)
+                rt->next_msg_id = 1u;
+            msg_id = rt->next_msg_id;
+            rt->tasks[slot_idx].in_use = true;
+            rt->tasks[slot_idx].cancel_busy_seen = false;
+            rt->tasks[slot_idx].fw_hung = false;
+            rt->tasks[slot_idx].task = *task;
+            rt->tasks[slot_idx].task.msg_id = msg_id;
+            m->active_tasks++;
+            if (task->cmds.cmd_type == XRING_VDSP_CMD_TYPE_PIL_REGISTER &&
+                !m->inject_pil_reg_timeout) {
+                (void)mock_register_pil_slot_locked(m, rt, &task->cmds.dsp_cmds[0], NULL);
+            }
+            task->msg_id = 0u;
+            m->enqueue_calls++;
+            rc = 0;
+            break;
+        }
         if (m->inject_zero_msg_id) {
             task->msg_id = 0u;
             m->enqueue_calls++;
@@ -1760,71 +3164,21 @@ static int mock_ioctl_fd(void *ctx, int fd, uint32_t req, void *arg)
                  * (0x10195508): non-4-PHDR ELF causes load_pil_lib != VDSP_OK -> main()
                  * exits without ch7 RX reply -> AP hits -ETIMEDOUT + CANCEL -EBUSY.
                  */
-                const struct xring_vdsp_xvp_buffer *bd;
-                mock_dmabuf_slot_t *bs;
-                xring_vdsp_xtlib_info_t xt;
-                uint32_t half_sz, pi, free_idx = MOCK_PIL_SLOTS;
-                const uint8_t *elf_ptr;
+                uint32_t fid = 0u;
 
-                if (m->inject_pil_reg_timeout || cmd->buffer_num < 1u) {
+                if (m->inject_pil_reg_timeout ||
+                    mock_register_pil_slot_locked(m, rt, cmd, &fid) != 0) {
                     rt->tasks[match_idx].fw_hung = true;
                     rc = -ETIMEDOUT;
                     break;
                 }
-                bd = &cmd->buffer[0];
-                bs = mock_find_iova_slot(rt, bd->addr, bd->size);
-                if (!bs || !bs->backing || bd->flag != XRING_VDSP_SRAM_BUF_FLAG_INOUT ||
-                    bd->size < 104u) {
-                    m->pil_xtlib_rejects++;
-                    rt->tasks[match_idx].fw_hung = true;
-                    rc = -ETIMEDOUT;
-                    break;
-                }
-                mock_audit_dmabuf_tail_guard(m, bs, bd->addr, bd->size);
-                half_sz = bd->size >> 1;
-                elf_ptr = bs->backing + (bd->addr - bs->iova);
-                if (xring_vdsp_elf_check_sram_xtlib_compat(elf_ptr, (size_t)half_sz, &xt, NULL, 0u) != 0 ||
-                    (uint64_t)xt.worst_code_bytes + (uint64_t)xt.worst_data_bytes > (uint64_t)half_sz) {
-                    m->pil_xtlib_rejects++;
-                    rt->tasks[match_idx].fw_hung = true;
-                    rc = -ETIMEDOUT;
-                    break;
-                }
-                for (pi = 0u; pi < MOCK_PIL_SLOTS; ++pi) {
-                    if (!rt->pils[pi].in_use) {
-                        free_idx = pi;
-                        break;
-                    }
-                }
-                if (free_idx >= MOCK_PIL_SLOTS) {
-                    rt->tasks[match_idx].fw_hung = true;
-                    rc = -ETIMEDOUT;
-                    break;
-                }
-                {
-                    uint32_t fid = XRING_VDSP_PIL_CUSTOM_ID_BASE + free_idx;
-                    size_t ncopy = cmd->in_data_size;
-                    if (ncopy >= sizeof(rt->pils[free_idx].entry_name))
-                        ncopy = sizeof(rt->pils[free_idx].entry_name) - 1u;
-                    memset(&rt->pils[free_idx], 0, sizeof(rt->pils[free_idx]));
-                    rt->pils[free_idx].in_use = true;
-                    rt->pils[free_idx].func_id = fid;
-                    rt->pils[free_idx].pil_iova = bd->addr;
-                    rt->pils[free_idx].pil_buf_bytes = bd->size;
-                    if (ncopy > 0u)
-                        memcpy(rt->pils[free_idx].entry_name, cmd->in_data, ncopy);
-                    rt->pils[free_idx].entry_name[ncopy] = '\0';
-                    m->loaded_pil_slots++;
-                    m->pil_register_calls++;
-
-                    st->total_cycle = 0u;
-                    cmd->status = 0u;
-                    cmd->profile_info.total_cycle = 4096u;
-                    cmd->com_param.cycle = 4096u;
-                    memset(cmd->out_data, 0, sizeof(cmd->out_data));
-                    wr_le32_dev(cmd->out_data, fid);
-                    cmd->out_data_size = 4u;
-                }
+                st->total_cycle = 0u;
+                cmd->status = 0u;
+                cmd->profile_info.total_cycle = 4096u;
+                cmd->com_param.cycle = 4096u;
+                memset(cmd->out_data, 0, sizeof(cmd->out_data));
+                wr_le32_dev(cmd->out_data, fid);
+                cmd->out_data_size = 4u;
             } else if (ctype == XRING_VDSP_CMD_TYPE_RUN_OPS) {
                 uint32_t pi, found = MOCK_PIL_SLOTS;
                 for (pi = 0u; pi < MOCK_PIL_SLOTS; ++pi) {
@@ -1929,58 +3283,73 @@ static int mock_ioctl_fd(void *ctx, int fd, uint32_t req, void *arg)
                             ? rd_le32_dev(cmd->in_data)
                             : XRING_VDSP_PIL_SMOKE_DEFAULT_SEED;
                         uint32_t tag = compute_pil_smoke_tag_dev(cmd->in_data, cmd->in_data_size, seed);
+                        int smoke_rc = 0;
 
-                        /*
-                         * Enforce silicon-verified sram.bin 0x41 buffer direction enum
-                         * (0=INPUT pre-op invalidate, 1=OUTPUT post-op writeback_inv,
-                         *  2=INOUT both) so misencoded flags cannot silently pass Mock!
-                         */
-                        for (bi = 0u; bi < cmd->buffer_num; ++bi) {
-                            const struct xring_vdsp_xvp_buffer *bd = &cmd->buffer[bi];
-                            mock_dmabuf_slot_t *bs = mock_find_iova_slot(rt, bd->addr, bd->size);
-                            if (!bs)
-                                continue;
-                            if (!in_slot &&
-                                (bd->flag == XRING_VDSP_SRAM_BUF_FLAG_INPUT ||
-                                 bd->flag == XRING_VDSP_SRAM_BUF_FLAG_INOUT)) {
-                                in_slot = bs;
-                                in_off = bd->addr - bs->iova;
-                                in_sz = bd->size;
-                            } else if (!out_slot &&
-                                       (bd->flag == XRING_VDSP_SRAM_BUF_FLAG_OUTPUT ||
-                                        bd->flag == XRING_VDSP_SRAM_BUF_FLAG_INOUT)) {
-                                out_slot = bs;
-                                out_off = bd->addr - bs->iova;
-                                out_sz = bd->size;
-                            }
-                        }
-                        if (in_slot && out_slot && in_slot->backing && out_slot->backing) {
-                            uint32_t k;
-                            uint8_t key = (uint8_t)(seed & 0xFFu);
-                            copy_n = (in_sz < out_sz) ? in_sz : out_sz;
-                            if (copy_n > 65536u)
-                                copy_n = 65536u;
-                            for (k = 0u; k < copy_n; ++k) {
-                                out_slot->backing[out_off + k] =
-                                    (uint8_t)(in_slot->backing[in_off + k] ^
-                                              (uint8_t)((key + (k & 0xFFu)) & 0xFFu));
-                            }
-                        }
-                        cmd->status = 0u;
-                        cmd->profile_info.total_cycle = 2048u + copy_n;
-                        cmd->com_param.cycle = 2048u + copy_n;
                         memset(cmd->out_data, 0, sizeof(cmd->out_data));
-                        wr_le32_dev(cmd->out_data + 0u, XRING_VDSP_PIL_SMOKE_MAGIC);
-                        wr_le32_dev(cmd->out_data + 4u, XRING_VDSP_PIL_OP_SMOKE_ID);
-                        wr_le32_dev(cmd->out_data + 8u, tag);
-                        wr_le32_dev(cmd->out_data + 12u, cmd->com_param.op_id);
-                        cmd->out_data_size = XRING_VDSP_XVP_INLINE_OUTDATA_SZ;
+                        /*
+                         * P1-03: Explicitly distinguish bufferless scalar probe (buffer_num == 0)
+                         * from dual-buffer data op (buffer_num == 2, equal-length 1..65536 B,
+                         * sram.bin 0/1/2 direction flags). Never clamp/truncate oversized buffers.
+                         */
+                        if (cmd->buffer_num == 0u) {
+                            if (cmd->com_param.input_num != 0u || cmd->com_param.output_num != 0u)
+                                smoke_rc = MOCK_PIL_PLUGIN_ERR_INVAL;
+                        } else if (cmd->buffer_num == 2u) {
+                            const struct xring_vdsp_xvp_buffer *b0 = &cmd->buffer[0];
+                            const struct xring_vdsp_xvp_buffer *b1 = &cmd->buffer[1];
+                            in_slot = mock_find_iova_slot(rt, b0->addr, b0->size);
+                            out_slot = mock_find_iova_slot(rt, b1->addr, b1->size);
+                            if ((b0->flag != XRING_VDSP_SRAM_BUF_FLAG_INPUT &&
+                                 b0->flag != XRING_VDSP_SRAM_BUF_FLAG_INOUT) ||
+                                (b1->flag != XRING_VDSP_SRAM_BUF_FLAG_OUTPUT &&
+                                 b1->flag != XRING_VDSP_SRAM_BUF_FLAG_INOUT) ||
+                                !in_slot || !out_slot ||
+                                !in_slot->backing || !out_slot->backing) {
+                                smoke_rc = MOCK_PIL_PLUGIN_ERR_INVAL;
+                            } else if (b0->size == 0u || b1->size == 0u ||
+                                       b0->size != b1->size ||
+                                       b0->size > XRING_VDSP_PIL_SMOKE_MAX_BYTES) {
+                                smoke_rc = MOCK_PIL_PLUGIN_ERR_RANGE;
+                            } else {
+                                uint32_t k;
+                                uint8_t key = (uint8_t)(seed & 0xFFu);
+                                in_off = b0->addr - in_slot->iova;
+                                out_off = b1->addr - out_slot->iova;
+                                copy_n = b0->size;
+                                for (k = 0u; k < copy_n; ++k) {
+                                    out_slot->backing[out_off + k] =
+                                        (uint8_t)(in_slot->backing[in_off + k] ^
+                                                  (uint8_t)((key + (k & 0xFFu)) & 0xFFu));
+                                }
+                            }
+                        } else {
+                            smoke_rc = MOCK_PIL_PLUGIN_ERR_INVAL;
+                        }
+
+                        if (smoke_rc != 0) {
+                            cmd->status = (uint32_t)smoke_rc;
+                            cmd->out_data_size = 0u;
+                        } else {
+                            cmd->status = 0u;
+                            cmd->profile_info.total_cycle = 2048u + copy_n;
+                            cmd->com_param.cycle = 2048u + copy_n;
+                            wr_le32_dev(cmd->out_data + 0u, XRING_VDSP_PIL_SMOKE_MAGIC);
+                            wr_le32_dev(cmd->out_data + 4u, XRING_VDSP_PIL_OP_SMOKE_ID);
+                            wr_le32_dev(cmd->out_data + 8u, tag);
+                            wr_le32_dev(cmd->out_data + 12u, cmd->com_param.op_id);
+                            cmd->out_data_size = XRING_VDSP_XVP_INLINE_OUTDATA_SZ;
+                        }
                         m->pil_exec_calls++;
                     }
                 }
             } else if (ctype == XRING_VDSP_CMD_TYPE_PIL_UNLOAD) {
                 uint32_t fid = (cmd->in_data_size >= 4u) ? rd_le32_dev(cmd->in_data) : 0u;
                 uint32_t pi, found = MOCK_PIL_SLOTS;
+                if (m->inject_pil_unload_timeout) {
+                    rt->tasks[match_idx].fw_hung = true;
+                    rc = -ETIMEDOUT;
+                    break;
+                }
                 for (pi = 0u; pi < MOCK_PIL_SLOTS; ++pi) {
                     if (rt->pils[pi].in_use && rt->pils[pi].func_id == fid) {
                         found = pi;
@@ -1988,9 +3357,12 @@ static int mock_ioctl_fd(void *ctx, int fd, uint32_t req, void *arg)
                     }
                 }
                 st->total_cycle = 0u;
-                if (found < MOCK_PIL_SLOTS &&
-                    mock_find_iova_slot(rt, rt->pils[found].pil_iova,
-                                        rt->pils[found].pil_buf_bytes) != NULL) {
+                if (m->inject_pil_unload_status != 0u) {
+                    /* Leave PIL slot loaded while returning injected firmware unload error. */
+                    cmd->status = m->inject_pil_unload_status;
+                } else if (found < MOCK_PIL_SLOTS &&
+                           mock_find_iova_slot(rt, rt->pils[found].pil_iova,
+                                               rt->pils[found].pil_buf_bytes) != NULL) {
                     memset(&rt->pils[found], 0, sizeof(rt->pils[found]));
                     m->loaded_pil_slots--;
                     m->pil_unload_calls++;
@@ -2012,6 +3384,9 @@ static int mock_ioctl_fd(void *ctx, int fd, uint32_t req, void *arg)
                 uint32_t in_off = 0u, in_sz = 0u, out_off = 0u, out_sz = 0u;
                 uint32_t bi, copied = 0u, out_crc = 0u;
                 uint32_t cycles = 512u;
+                uint32_t diag_status = 0u;
+                uint32_t inline_magic = XRING_VDSP_XRP_INLINE_MAGIC;
+                uint32_t inline_status = 0u;
 
                 for (bi = 0u; bi < cmd->buffer_num; ++bi) {
                     const struct xring_vdsp_xvp_buffer *bd = &cmd->buffer[bi];
@@ -2030,14 +3405,20 @@ static int mock_ioctl_fd(void *ctx, int fd, uint32_t req, void *arg)
                     }
                 }
                 if (in_slot && out_slot && in_slot->backing && out_slot->backing) {
-                    uint32_t k;
-                    copied = (in_sz < out_sz) ? in_sz : out_sz;
-                    for (k = 0u; k < copied; ++k) {
-                        out_slot->backing[out_off + k] =
-                            (uint8_t)(in_slot->backing[in_off + k] ^ m->loopback_xor_mask);
+                    if (in_sz > out_sz) {
+                        /* Refuse silent truncation when output capacity < input length. */
+                        diag_status = (uint32_t)MOCK_PIL_PLUGIN_ERR_RANGE;
+                        inline_status = diag_status;
+                    } else {
+                        uint32_t k;
+                        copied = in_sz;
+                        for (k = 0u; k < copied; ++k) {
+                            out_slot->backing[out_off + k] =
+                                (uint8_t)(in_slot->backing[in_off + k] ^ m->loopback_xor_mask);
+                        }
+                        out_crc = xring_vdsp_crc32(out_slot->backing + out_off, copied);
+                        cycles = 1024u + copied;
                     }
-                    out_crc = xring_vdsp_crc32(out_slot->backing + out_off, copied);
-                    cycles = 1024u + copied;
                 }
                 /*
                  * Mirror OS4 hpc_xrp_task.ko save_task_result(): kernel copies only
@@ -2046,18 +3427,34 @@ static int mock_ioctl_fd(void *ctx, int fd, uint32_t req, void *arg)
                  * dsp_cmds[0].profile_info.total_cycle and com_param.cycle.
                  */
                 st->total_cycle = 0u;
-                cmd->status = 0u;
+                cmd->status = (m->inject_reply_cmd_status != 0u)
+                    ? m->inject_reply_cmd_status
+                    : diag_status;
                 cmd->profile_info.total_cycle = cycles;
                 cmd->com_param.cycle = cycles;
                 memset(cmd->out_data, 0, sizeof(cmd->out_data));
-                wr_le32_dev(cmd->out_data + 0u, XRING_VDSP_XRP_INLINE_MAGIC);
-                wr_le32_dev(cmd->out_data + 4u, 0u);
+                if (m->inject_reply_inline_magic != 0u)
+                    inline_magic = m->inject_reply_inline_magic;
+                if (m->inject_reply_inline_status != 0u)
+                    inline_status = m->inject_reply_inline_status;
+                if (m->inject_reply_valid_len_override)
+                    copied = m->inject_reply_valid_len;
+                if (m->inject_reply_bad_crc)
+                    out_crc ^= 0x00000001u;
+                wr_le32_dev(cmd->out_data + 0u, inline_magic);
+                wr_le32_dev(cmd->out_data + 4u, inline_status);
                 wr_le32_dev(cmd->out_data + 8u, copied);
                 wr_le32_dev(cmd->out_data + 12u, out_crc);
-                cmd->out_data_size = XRING_VDSP_XVP_INLINE_OUTDATA_SZ;
+                cmd->out_data_size = m->inject_reply_short_inline
+                    ? 8u
+                    : XRING_VDSP_XVP_INLINE_OUTDATA_SZ;
             }
 
             *task = *st;
+            if (m->inject_reply_cmd_num != 0u)
+                task->cmds.cmd_num = m->inject_reply_cmd_num;
+            if (m->inject_reply_cmd_type_override)
+                task->cmds.cmd_type = m->inject_reply_cmd_type;
             if (m->inject_wrong_wait_msg_id)
                 task->msg_id ^= 0x5A5A5A5Au;
             rt->tasks[match_idx].in_use = false;
@@ -2191,6 +3588,157 @@ XRING_VDSP_API void xring_vdsp_mock_dev_ops(xring_vdsp_mock_xvp_dev_t *mock,
     out_ops->ioctl_fn = mock_ioctl_fd;
     out_ops->mmap_fn = mock_mmap_fd;
     out_ops->munmap_fn = mock_munmap_fd;
+}
+
+static bool ops_is_direct_mock(const xring_vdsp_dev_ops_t *ops)
+{
+    return (ops != NULL &&
+            ops->open_chr_fn == mock_open_chr &&
+            ops->close_fn == mock_close_fd &&
+            ops->user_ctx != NULL);
+}
+
+static bool ops_is_posix_coord(const xring_vdsp_dev_ops_t *ops)
+{
+    if (!ops)
+        return true;
+    return (ops->open_chr_fn == posix_open_chardev &&
+            ops->close_fn == posix_close_fd &&
+            (!ops->mmap_fn || ops->mmap_fn == posix_mmap_fd));
+}
+
+static bool ops_uses_posix_close(const xring_vdsp_dev_ops_t *ops)
+{
+    return (!ops || ops->close_fn == posix_close_fd);
+}
+
+XRING_VDSP_API uint32_t xring_vdsp_deferred_reclaim_count(
+    const xring_vdsp_dev_ops_t *ops)
+{
+    if (ops_is_direct_mock(ops)) {
+        xring_vdsp_mock_xvp_dev_t *m = (xring_vdsp_mock_xvp_dev_t *)ops->user_ctx;
+        mock_runtime_state_t *rt;
+        uint32_t cnt = 0u;
+        if (!m->initialized || !m->runtime_state)
+            return 0u;
+        rt = (mock_runtime_state_t *)m->runtime_state;
+        pthread_mutex_lock(&m->lock);
+        if (m->deferred_reclaim_pending > 0)
+            cnt = (uint32_t)m->deferred_reclaim_pending;
+        cnt += popcount_u64_dev(rt->pending_close_queue_fd_mask);
+        pthread_mutex_unlock(&m->lock);
+        return cnt;
+    }
+    if (ops_is_posix_coord(ops)) {
+        uint32_t cnt = 0u;
+        pthread_mutex_lock(&g_posix_qcoord_lock);
+        cnt = (uint32_t)g_posix_deferred_len + posix_qcoord_pending_close_count_locked();
+        pthread_mutex_unlock(&g_posix_qcoord_lock);
+        return cnt;
+    }
+    return custom_cleanup_count(ops);
+}
+
+XRING_VDSP_API int xring_vdsp_retry_deferred_reclaim(
+    const xring_vdsp_dev_ops_t *ops,
+    uint32_t *opt_remaining)
+{
+    if (opt_remaining)
+        *opt_remaining = 0u;
+
+    if (ops_is_direct_mock(ops)) {
+        xring_vdsp_mock_xvp_dev_t *m = (xring_vdsp_mock_xvp_dev_t *)ops->user_ctx;
+        mock_runtime_state_t *rt;
+        uint32_t slot;
+        int first_err = 0;
+        uint32_t rem = 0u;
+
+        if (!m->initialized || !m->runtime_state)
+            return -EINVAL;
+        rt = (mock_runtime_state_t *)m->runtime_state;
+
+        pthread_mutex_lock(&m->lock);
+        for (slot = 0u; slot < MOCK_FD_SLOTS; ++slot) {
+            uint64_t bit = (UINT64_C(1) << slot);
+            int qfd;
+            if ((rt->pending_close_queue_fd_mask & bit) == 0u)
+                continue;
+            qfd = MOCK_FD_QUEUE_BASE + (int)slot;
+            if (!mock_has_slot(m->queue_fd_mask, qfd, MOCK_FD_QUEUE_BASE)) {
+                rt->pending_close_queue_fd_mask &= ~bit;
+                continue;
+            }
+            m->close_calls++;
+            if (m->inject_close_queue_err != 0) {
+                if (first_err == 0)
+                    first_err = m->inject_close_queue_err;
+                continue;
+            }
+            (void)mock_free_slot(&m->queue_fd_mask, qfd, MOCK_FD_QUEUE_BASE);
+            rt->pending_close_queue_fd_mask &= ~bit;
+            m->open_queue_fds--;
+            if (m->open_queue_fds == 0)
+                mock_queue_release_locked(m, rt, &first_err);
+        }
+        mock_drain_deferred_locked(m, rt, &first_err);
+        if (m->deferred_reclaim_pending > 0)
+            rem = (uint32_t)m->deferred_reclaim_pending;
+        rem += popcount_u64_dev(rt->pending_close_queue_fd_mask);
+        pthread_mutex_unlock(&m->lock);
+
+        if (opt_remaining)
+            *opt_remaining = rem;
+        return first_err;
+    }
+
+    if (ops_is_posix_coord(ops))
+        return posix_qcoord_retry_all(opt_remaining);
+
+    return custom_cleanup_retry(ops, opt_remaining);
+}
+
+XRING_VDSP_API void xring_vdsp_posix_qcoord_get_stats(
+    xring_vdsp_posix_qcoord_stats_t *out_stats)
+{
+    if (!out_stats)
+        return;
+    memset(out_stats, 0, sizeof(*out_stats));
+    pthread_mutex_lock(&g_posix_qcoord_lock);
+    out_stats->open_queue_count = (uint32_t)g_posix_open_queues_len;
+    out_stats->open_queue_capacity = (uint32_t)g_posix_open_queues_cap;
+    out_stats->open_queue_max_limit = posix_qcoord_effective_open_limit_locked();
+    out_stats->deferred_count = (uint32_t)g_posix_deferred_len;
+    out_stats->deferred_capacity = (uint32_t)g_posix_deferred_cap;
+    out_stats->pending_close_queue_count = posix_qcoord_pending_close_count_locked();
+    out_stats->deferred_reclaim_reserved = (uint32_t)g_posix_deferred_reclaim_reserved;
+    out_stats->dmabuf_close_error_count = g_posix_dmabuf_close_errors;
+    out_stats->last_dmabuf_close_error = g_posix_last_dmabuf_close_err;
+    pthread_mutex_unlock(&g_posix_qcoord_lock);
+}
+
+XRING_VDSP_API int xring_vdsp_posix_qcoord_set_open_limit(uint32_t max_open_queues)
+{
+    if (max_open_queues > POSIX_QCOORD_HARD_MAX_SLOTS)
+        return -ERANGE;
+    pthread_mutex_lock(&g_posix_qcoord_lock);
+    if (max_open_queues > 0u && g_posix_open_queues_len > (size_t)max_open_queues) {
+        pthread_mutex_unlock(&g_posix_qcoord_lock);
+        return -EBUSY;
+    }
+    g_posix_open_queues_max = max_open_queues;
+    pthread_mutex_unlock(&g_posix_qcoord_lock);
+    return 0;
+}
+
+XRING_VDSP_API void xring_vdsp_coord_set_test_hooks(
+    const xring_vdsp_coord_test_hooks_t *hooks)
+{
+    pthread_mutex_lock(&g_coord_hooks_lock);
+    if (hooks)
+        g_coord_hooks = *hooks;
+    else
+        memset(&g_coord_hooks, 0, sizeof(g_coord_hooks));
+    pthread_mutex_unlock(&g_coord_hooks_lock);
 }
 
 XRING_VDSP_API const char *xring_vdsp_mdr_status_name(uint32_t status)
@@ -2715,13 +4263,15 @@ XRING_VDSP_API int xring_vdsp_parse_kernel_args(
     return 0;
 }
 
-XRING_VDSP_API int xring_vdsp_dmabuf_alloc(
+static int dmabuf_alloc_internal(
     const char *heap_path,
     size_t req_bytes,
     const xring_vdsp_dev_ops_t *ops,
     int *out_dmabuf_fd,
     uint32_t *out_aligned_size,
-    uint32_t *opt_eintr_retries)
+    uint32_t *opt_eintr_retries,
+    xring_vdsp_dmabuf_alloc_diag_t *opt_diag,
+    size_t *opt_custom_reserved_budget)
 {
     xring_vdsp_dev_ops_t local_ops;
     const xring_vdsp_dev_ops_t *use_ops;
@@ -2733,11 +4283,21 @@ XRING_VDSP_API int xring_vdsp_dmabuf_alloc(
     struct xring_vdsp_dma_heap_alloc_data ad;
     struct stat st0_before;
     bool is_posix;
+    bool uses_posix_close = false;
     bool fd0_open_before = false;
+    bool has_db_id = false;
+    uint64_t db_dev = 0u;
+    uint64_t db_ino = 0u;
     int heap_fd;
     int dmabuf_fd;
     int rc;
     int close_rc;
+    xring_vdsp_dmabuf_alloc_diag_t diag;
+
+    memset(&diag, 0, sizeof(diag));
+    diag.unclosed_dmabuf_fd = -1;
+    if (opt_diag)
+        *opt_diag = diag;
 
     if (!out_dmabuf_fd || !out_aligned_size)
         return -EINVAL;
@@ -2760,6 +4320,7 @@ XRING_VDSP_API int xring_vdsp_dmabuf_alloc(
     is_posix = (use_ops->open_chr_fn == posix_open_chardev &&
                 use_ops->ioctl_fn == posix_ioctl_fd &&
                 use_ops->close_fn == posix_close_fd);
+    uses_posix_close = ops_uses_posix_close(use_ops);
 
     /*
      * Open DMA-Heap read-only (O_RDONLY | O_CLOEXEC | O_NONBLOCK): on OS4.0.5.0
@@ -2819,15 +4380,92 @@ XRING_VDSP_API int xring_vdsp_dmabuf_alloc(
         return -EPROTO;
     }
 
+    if (uses_posix_close)
+        capture_posix_dmabuf_id(dmabuf_fd, &has_db_id, &db_dev, &db_ino);
+
     close_rc = use_ops->close_fn(use_ops->user_ctx, heap_fd);
     if (close_rc != 0) {
-        (void)use_ops->close_fn(use_ops->user_ctx, dmabuf_fd);
-        return (close_rc < 0) ? close_rc : -EPROTO;
+        int heap_err = (close_rc < 0) ? close_rc : -EPROTO;
+        diag.heap_close_error = heap_err;
+
+        /*
+         * B3: Even when close(heap_fd) fails, still close dmabuf_fd and record
+         * its close result so dual-close failures are never silently dropped.
+         */
+        if (uses_posix_close) {
+            int tmp_fd = dmabuf_fd;
+            bool owns_tmp = true;
+            bool att_tmp = false;
+            int db_err = 0;
+            (void)posix_close_dmabuf_once(&tmp_fd, &owns_tmp, &att_tmp,
+                                          has_db_id, db_dev, db_ino, &db_err);
+            if (db_err != 0)
+                diag.dmabuf_close_error = db_err;
+        } else {
+            int dcrc = use_ops->close_fn(use_ops->user_ctx, dmabuf_fd);
+            if (dcrc != 0) {
+                int db_err = (dcrc < 0) ? dcrc : -EPROTO;
+                xring_vdsp_dmabuf_map_t tmp_map;
+                int src = 0;
+                bool stashed = false;
+
+                diag.dmabuf_close_error = db_err;
+                diag.unclosed_dmabuf_fd = dmabuf_fd;
+                memset(&tmp_map, 0, sizeof(tmp_map));
+                tmp_map.dmabuf_fd = dmabuf_fd;
+                tmp_map.owns_dmabuf_fd = true;
+                tmp_map.size = (uint32_t)aligned;
+                tmp_map.last_cleanup_error = db_err;
+                tmp_map.dmabuf_close_error = db_err;
+                if (ops_is_direct_mock(use_ops)) {
+                    src = mock_stash_deferred_slot(
+                        (xring_vdsp_mock_xvp_dev_t *)use_ops->user_ctx,
+                        &tmp_map, true, false, 0u, &stashed);
+                } else {
+                    src = custom_cleanup_stash_map(
+                        use_ops, &tmp_map, -1, false, 0u, opt_custom_reserved_budget);
+                    stashed = (src == 0);
+                }
+                if (src != 0)
+                    diag.dmabuf_stash_error = src;
+                diag.dmabuf_stashed_for_retry = stashed;
+            }
+        }
+        if (opt_diag)
+            *opt_diag = diag;
+        return heap_err;
     }
 
     *out_dmabuf_fd = dmabuf_fd;
     *out_aligned_size = (uint32_t)aligned;
     return 0;
+}
+
+XRING_VDSP_API int xring_vdsp_dmabuf_alloc_ex(
+    const char *heap_path,
+    size_t req_bytes,
+    const xring_vdsp_dev_ops_t *ops,
+    int *out_dmabuf_fd,
+    uint32_t *out_aligned_size,
+    uint32_t *opt_eintr_retries,
+    xring_vdsp_dmabuf_alloc_diag_t *opt_diag)
+{
+    return dmabuf_alloc_internal(heap_path, req_bytes, ops,
+                                 out_dmabuf_fd, out_aligned_size,
+                                 opt_eintr_retries, opt_diag, NULL);
+}
+
+XRING_VDSP_API int xring_vdsp_dmabuf_alloc(
+    const char *heap_path,
+    size_t req_bytes,
+    const xring_vdsp_dev_ops_t *ops,
+    int *out_dmabuf_fd,
+    uint32_t *out_aligned_size,
+    uint32_t *opt_eintr_retries)
+{
+    return dmabuf_alloc_internal(heap_path, req_bytes, ops,
+                                 out_dmabuf_fd, out_aligned_size,
+                                 opt_eintr_retries, NULL, NULL);
 }
 
 static int map_dmabuf_internal(
@@ -2843,6 +4481,9 @@ static int map_dmabuf_internal(
     const xring_vdsp_dev_ops_t *use_ops;
     struct xring_vdsp_xvp_memmap_info info;
     size_t ps = dev_page_size();
+    bool pre_has_id = false;
+    uint64_t pre_dev = 0u;
+    uint64_t pre_ino = 0u;
     int rc;
 
     if (xvp_fd < 0 || dmabuf_fd < 0 || !out_map)
@@ -2877,6 +4518,9 @@ static int map_dmabuf_internal(
         use_ops = &local_ops;
     }
 
+    if (ops_uses_posix_close(use_ops))
+        capture_posix_dmabuf_id(dmabuf_fd, &pre_has_id, &pre_dev, &pre_ino);
+
     memset(&info, 0, sizeof(info));
     info.fd = (int32_t)dmabuf_fd;
     info.size = (int32_t)size;
@@ -2894,11 +4538,32 @@ static int map_dmabuf_internal(
         (info.da & (uint32_t)(ps - 1u)) != 0u ||
         xring_vdsp_check_iova_range((uint64_t)info.da, (uint64_t)size) != 0) {
         struct xring_vdsp_xvp_memmap_info um;
+        int urc;
         memset(&um, 0, sizeof(um));
         um.fd = (int32_t)dmabuf_fd;
         um.size = (int32_t)size;
         um.type = mem_type;
-        (void)call_ioctl_retry(use_ops, xvp_fd, XRING_VDSP_IOC_UNMAP, &um, opt_eintr_retries);
+        urc = call_ioctl_retry(use_ops, xvp_fd, XRING_VDSP_IOC_UNMAP, &um, opt_eintr_retries);
+        if (urc != 0) {
+            /*
+             * P1-05: Rollback UNMAP failed, so the kernel SMMU mapping is still live!
+             * Retain full mapping record and preserve rollback error separately from primary -EACCES.
+             */
+            out_map->dmabuf_fd = dmabuf_fd;
+            out_map->owns_dmabuf_fd = false;
+            out_map->size = (uint32_t)size;
+            out_map->mem_type = mem_type;
+            out_map->iova = info.da;
+            out_map->cpu_addr = NULL;
+            out_map->vdsp_mapped = true;
+            out_map->cpu_mapped = false;
+            out_map->has_owner = true;
+            out_map->owner_thread = pthread_self();
+            out_map->last_cleanup_error = (urc < 0) ? urc : -EPROTO;
+            out_map->has_dmabuf_id = pre_has_id;
+            out_map->dmabuf_dev = pre_dev;
+            out_map->dmabuf_ino = pre_ino;
+        }
         return -EACCES;
     }
 
@@ -2912,6 +4577,10 @@ static int map_dmabuf_internal(
     out_map->cpu_mapped = false;
     out_map->has_owner = true;
     out_map->owner_thread = pthread_self();
+    out_map->last_cleanup_error = 0;
+    out_map->has_dmabuf_id = pre_has_id;
+    out_map->dmabuf_dev = pre_dev;
+    out_map->dmabuf_ino = pre_ino;
     return 0;
 }
 
@@ -3012,16 +4681,22 @@ static int unmap_dmabuf_internal(
     if (map->vdsp_mapped && xvp_fd < 0)
         return -EBADF;
 
-    /* 1. Release CPU mapping first. */
+    /* 1. Release CPU mapping first; retain record if munmap fails (P1-05). */
     if (map->cpu_mapped) {
         int mrc = use_ops->munmap_fn(use_ops->user_ctx, map->cpu_addr, (size_t)map->size);
-        map->cpu_mapped = false;
-        map->cpu_addr = NULL;
-        if (mrc != 0 && first_err == 0)
-            first_err = (mrc < 0) ? mrc : -EPROTO;
+        if (mrc == 0) {
+            map->cpu_mapped = false;
+            map->cpu_addr = NULL;
+        } else {
+            int err = (mrc < 0) ? mrc : -EPROTO;
+            if (first_err == 0)
+                first_err = err;
+            if (map->last_cleanup_error == 0)
+                map->last_cleanup_error = err;
+        }
     }
 
-    /* 2. Symmetrically unmap from VDSP SMMU while dmabuf_fd is still open. */
+    /* 2. Symmetrically unmap from VDSP SMMU while dmabuf_fd is still open; retain record on error (P1-05). */
     if (map->vdsp_mapped) {
         struct xring_vdsp_xvp_memmap_info um;
         int urc;
@@ -3041,24 +4716,48 @@ static int unmap_dmabuf_internal(
             int err = (urc < 0) ? urc : -EPROTO;
             if (first_err == 0)
                 first_err = err;
-            /* If we are closing an owned fd anyway, clear vdsp_mapped state after logging error. */
-            if (map->owns_dmabuf_fd) {
-                map->vdsp_mapped = false;
-                map->iova = 0u;
-                map->has_owner = false;
+            if (map->last_cleanup_error == 0)
+                map->last_cleanup_error = err;
+        }
+    }
+
+    /*
+     * 3. Close owned DMA-BUF fd ONLY after both CPU and VDSP mappings are confirmed released.
+     * On Linux POSIX, enforce single close() + identity check so failed close() never retries
+     * on a reused fd; on mock/custom ops, retain fd for explicit retry recovery.
+     */
+    if (map->owns_dmabuf_fd && map->dmabuf_fd >= 0 &&
+        !map->vdsp_mapped && !map->cpu_mapped) {
+        if (ops_uses_posix_close(use_ops)) {
+            int cerr = 0;
+            int crc = posix_close_dmabuf_once(
+                &map->dmabuf_fd, &map->owns_dmabuf_fd, &map->dmabuf_close_attempted,
+                map->has_dmabuf_id, map->dmabuf_dev, map->dmabuf_ino, &cerr);
+            if (crc != 0) {
+                map->dmabuf_close_error = cerr;
+                if (first_err == 0)
+                    first_err = cerr;
+                if (map->last_cleanup_error == 0)
+                    map->last_cleanup_error = cerr;
+            }
+        } else {
+            int crc = use_ops->close_fn(use_ops->user_ctx, map->dmabuf_fd);
+            if (crc == 0) {
+                map->dmabuf_fd = -1;
+                map->owns_dmabuf_fd = false;
+            } else {
+                int err = (crc < 0) ? crc : -EPROTO;
+                map->dmabuf_close_error = err;
+                if (first_err == 0)
+                    first_err = err;
+                if (map->last_cleanup_error == 0)
+                    map->last_cleanup_error = err;
             }
         }
     }
 
-    /* 3. Close owned DMA-BUF fd last. */
-    if (map->owns_dmabuf_fd && map->dmabuf_fd >= 0) {
-        int crc = use_ops->close_fn(use_ops->user_ctx, map->dmabuf_fd);
-        map->dmabuf_fd = -1;
-        map->owns_dmabuf_fd = false;
-        if (crc != 0 && first_err == 0)
-            first_err = (crc < 0) ? crc : -EPROTO;
-    }
-
+    if (first_err == 0)
+        map->last_cleanup_error = 0;
     return first_err;
 }
 
@@ -3068,6 +4767,20 @@ XRING_VDSP_API int xring_vdsp_unmap_dmabuf(
     const xring_vdsp_dev_ops_t *ops)
 {
     return unmap_dmabuf_internal(xvp_fd, map, ops, NULL, NULL);
+}
+
+static void record_cleanup_error(int *cleanup_err, char cleanup_stage[32],
+                                 int err, const char *stage)
+{
+    int norm = (err < 0) ? err : -EPROTO;
+
+    if (err == 0 || !cleanup_err)
+        return;
+    if (*cleanup_err == 0) {
+        *cleanup_err = norm;
+        if (cleanup_stage && stage)
+            set_stage(cleanup_stage, stage);
+    }
 }
 
 static int alloc_map_mmap_buf(
@@ -3080,6 +4793,10 @@ static int alloc_map_mmap_buf(
     uint32_t *map_count,
     uint32_t *unmap_count,
     char stage_out[32],
+    int *cleanup_err_out,
+    char cleanup_stage_out[32],
+    bool *opt_deferred_pending,
+    size_t *opt_custom_reserved_budget,
     const char *stage_alloc,
     const char *stage_map,
     const char *stage_mmap)
@@ -3087,27 +4804,87 @@ static int alloc_map_mmap_buf(
     int dmabuf_fd = -1;
     uint32_t aligned = 0u;
     void *cpu_ptr = NULL;
+    bool has_db_id = false;
+    uint64_t db_dev = 0u;
+    uint64_t db_ino = 0u;
+    xring_vdsp_dmabuf_alloc_diag_t alloc_diag;
     int rc;
 
     memset(out_map, 0, sizeof(*out_map));
     out_map->dmabuf_fd = -1;
 
     /* Step A: DMA_HEAP_IOCTL_ALLOC */
-    rc = xring_vdsp_dmabuf_alloc(heap_path, req_bytes, ops, &dmabuf_fd, &aligned, eintr_retries);
+    rc = dmabuf_alloc_internal(heap_path, req_bytes, ops, &dmabuf_fd, &aligned,
+                               eintr_retries, &alloc_diag, opt_custom_reserved_budget);
     if (rc != 0) {
+        if (alloc_diag.dmabuf_close_error != 0) {
+            record_cleanup_error(cleanup_err_out, cleanup_stage_out,
+                                 alloc_diag.dmabuf_close_error, "alloc_close_dmabuf");
+        }
+        if (alloc_diag.dmabuf_stash_error != 0) {
+            record_cleanup_error(cleanup_err_out, cleanup_stage_out,
+                                 alloc_diag.dmabuf_stash_error, "alloc_defer_dmabuf");
+        }
+        if (alloc_diag.dmabuf_stashed_for_retry && opt_deferred_pending)
+            *opt_deferred_pending = true;
         set_stage(stage_out, stage_alloc);
         return rc;
     }
+    if (ops_uses_posix_close(ops))
+        capture_posix_dmabuf_id(dmabuf_fd, &has_db_id, &db_dev, &db_ino);
 
     /* Step B: VDSP_IOCTL_MAP (MUST precede DMA_BUF_IOCTL_SYNC!) */
     rc = map_dmabuf_internal(xvp_fd, dmabuf_fd, (size_t)aligned,
                              XRING_VDSP_MEM_TYPE_GENERIC, ops, out_map, eintr_retries);
     if (rc != 0) {
-        (void)ops->close_fn(ops->user_ctx, dmabuf_fd);
+        if (out_map->vdsp_mapped) {
+            /*
+             * P1-05: Bad-IOVA rollback UNMAP failed; keep live VDSP mapping & owned fd
+             * intact so caller teardown coordinates deferred release without closing while mapped.
+             */
+            out_map->owns_dmabuf_fd = true;
+            out_map->has_dmabuf_id = has_db_id;
+            out_map->dmabuf_dev = db_dev;
+            out_map->dmabuf_ino = db_ino;
+            if (map_count)
+                (*map_count)++;
+            record_cleanup_error(cleanup_err_out, cleanup_stage_out,
+                                 out_map->last_cleanup_error ? out_map->last_cleanup_error : -EIO,
+                                 "map_rollback");
+        } else if (ops_uses_posix_close(ops)) {
+            int tmp_fd = dmabuf_fd;
+            bool owns_tmp = true;
+            bool att_tmp = false;
+            int cerr = 0;
+            int crc = posix_close_dmabuf_once(&tmp_fd, &owns_tmp, &att_tmp,
+                                              has_db_id, db_dev, db_ino, &cerr);
+            if (crc != 0) {
+                out_map->dmabuf_close_attempted = true;
+                out_map->dmabuf_close_error = cerr;
+                out_map->last_cleanup_error = cerr;
+                record_cleanup_error(cleanup_err_out, cleanup_stage_out, cerr, "map_close");
+            }
+        } else {
+            int crc = ops->close_fn(ops->user_ctx, dmabuf_fd);
+            if (crc != 0) {
+                int cerr = (crc < 0) ? crc : -EPROTO;
+                out_map->dmabuf_fd = dmabuf_fd;
+                out_map->owns_dmabuf_fd = true;
+                out_map->size = aligned;
+                out_map->dmabuf_close_error = cerr;
+                out_map->last_cleanup_error = cerr;
+                record_cleanup_error(cleanup_err_out, cleanup_stage_out, cerr, "map_close");
+            }
+        }
         set_stage(stage_out, stage_map);
         return rc;
     }
     out_map->owns_dmabuf_fd = true;
+    if (ops_uses_posix_close(ops)) {
+        out_map->has_dmabuf_id = has_db_id;
+        out_map->dmabuf_dev = db_dev;
+        out_map->dmabuf_ino = db_ino;
+    }
     if (map_count)
         (*map_count)++;
 
@@ -3116,15 +4893,398 @@ static int alloc_map_mmap_buf(
     if (rc != 0 || !cpu_ptr) {
         int err = (rc < 0) ? rc : ((rc > 0) ? -EPROTO : -ENOMEM);
         bool unmapped = false;
-        (void)unmap_dmabuf_internal(xvp_fd, out_map, ops, eintr_retries, &unmapped);
+        int trc = unmap_dmabuf_internal(xvp_fd, out_map, ops, eintr_retries, &unmapped);
         if (unmapped && unmap_count)
             (*unmap_count)++;
+        if (trc != 0)
+            record_cleanup_error(cleanup_err_out, cleanup_stage_out, trc, "mmap_rollback");
         set_stage(stage_out, stage_mmap);
         return err;
     }
     out_map->cpu_addr = cpu_ptr;
     out_map->cpu_mapped = true;
     return 0;
+}
+
+static bool mock_dmabuf_is_vdsp_mapped_locked(const xring_vdsp_mock_xvp_dev_t *m,
+                                              const mock_runtime_state_t *rt,
+                                              int dmabuf_fd)
+{
+    uint32_t idx;
+
+    if (!m || !rt || !mock_has_slot(m->dmabuf_fd_mask, dmabuf_fd, MOCK_FD_DMABUF_BASE))
+        return false;
+    idx = (uint32_t)(dmabuf_fd - MOCK_FD_DMABUF_BASE);
+    return rt->dmabufs[idx].vdsp_mapped;
+}
+
+static int mock_mark_queue_close_pending(xring_vdsp_mock_xvp_dev_t *m, int qfd)
+{
+    mock_runtime_state_t *rt;
+    int rc = -EBADF;
+
+    if (!m || !m->initialized || !m->runtime_state)
+        return -EINVAL;
+    rt = (mock_runtime_state_t *)m->runtime_state;
+    pthread_mutex_lock(&m->lock);
+    if (mock_has_slot(m->queue_fd_mask, qfd, MOCK_FD_QUEUE_BASE)) {
+        rt->pending_close_queue_fd_mask |= (UINT64_C(1) << (uint32_t)(qfd - MOCK_FD_QUEUE_BASE));
+        rc = 0;
+    }
+    pthread_mutex_unlock(&m->lock);
+    return rc;
+}
+
+static int mock_stash_deferred_slot(
+    xring_vdsp_mock_xvp_dev_t *m,
+    const xring_vdsp_dmabuf_map_t *map,
+    bool force_stash,
+    bool pil_bound,
+    uint32_t pil_func_id,
+    bool *out_stashed)
+{
+    mock_runtime_state_t *rt;
+    uint32_t idx;
+
+    if (out_stashed)
+        *out_stashed = false;
+    if (!m || !m->initialized || !m->runtime_state || !map)
+        return -EINVAL;
+    rt = (mock_runtime_state_t *)m->runtime_state;
+
+    pthread_mutex_lock(&m->lock);
+    if (!force_stash &&
+        (m->open_queue_fds == 0 || !mock_dmabuf_is_vdsp_mapped_locked(m, rt, map->dmabuf_fd))) {
+        pthread_mutex_unlock(&m->lock);
+        return 0;
+    }
+    /*
+     * B2: Bind every mock DMA-BUF 1-to-1 to its own deferred reclamation slot
+     * (idx = dmabuf_fd - MOCK_FD_DMABUF_BASE) so an active mapping can NEVER hit -ENOSPC.
+     */
+    if (map->dmabuf_fd < MOCK_FD_DMABUF_BASE ||
+        map->dmabuf_fd >= MOCK_FD_DMABUF_BASE + (int)MOCK_FD_SLOTS) {
+        pthread_mutex_unlock(&m->lock);
+        return -EBADF;
+    }
+    idx = (uint32_t)(map->dmabuf_fd - MOCK_FD_DMABUF_BASE);
+    if (!rt->deferred[idx].in_use)
+        m->deferred_reclaim_pending++;
+    rt->deferred[idx].in_use = true;
+    rt->deferred[idx].dmabuf_fd = map->dmabuf_fd;
+    rt->deferred[idx].owns_dmabuf_fd = map->owns_dmabuf_fd;
+    rt->deferred[idx].size = map->size;
+    rt->deferred[idx].iova = map->iova;
+    rt->deferred[idx].vdsp_mapped = map->vdsp_mapped;
+    rt->deferred[idx].cpu_mapped = map->cpu_mapped;
+    rt->deferred[idx].cpu_addr = map->cpu_addr;
+    rt->deferred[idx].pil_bound = pil_bound;
+    rt->deferred[idx].pil_func_id = pil_func_id;
+    if (out_stashed)
+        *out_stashed = true;
+    pthread_mutex_unlock(&m->lock);
+    return 0;
+}
+
+static int record_failed_queue_close_for_retry(
+    const xring_vdsp_dev_ops_t *use_ops,
+    int xvp_fd,
+    bool has_posix_dev,
+    dev_t p_dev,
+    dev_t p_rdev,
+    size_t *opt_custom_reserved_budget)
+{
+    if (!use_ops || xvp_fd < 0)
+        return -EINVAL;
+    if (ops_is_direct_mock(use_ops)) {
+        return mock_mark_queue_close_pending(
+            (xring_vdsp_mock_xvp_dev_t *)use_ops->user_ctx, xvp_fd);
+    }
+    if (ops_is_posix_coord(use_ops)) {
+        return posix_qcoord_mark_close_pending(xvp_fd, has_posix_dev, p_dev, p_rdev);
+    }
+    return custom_cleanup_stash_queue_fd(use_ops, xvp_fd, opt_custom_reserved_budget);
+}
+
+static void teardown_vdsp_maps_and_queue(
+    int *xvp_fd_ptr,
+    const xring_vdsp_dev_ops_t *use_ops,
+    xring_vdsp_dmabuf_map_t **maps,
+    const char *const *mstages,
+    const bool *map_defer_flags,
+    const bool *map_pil_flags,
+    size_t map_count,
+    uint32_t pil_func_id,
+    size_t *posix_reserved_budget,
+    size_t *custom_reserved_budget,
+    uint32_t *eintr_retries,
+    uint32_t *unmap_count,
+    bool *exception_active,
+    bool *unmap_deferred_to_release,
+    bool *deferred_release_pending,
+    uint32_t *deferred_pending_count,
+    int *primary_rc,
+    char primary_stage[32],
+    int *cleanup_err,
+    char cleanup_stage[32])
+{
+    size_t mi;
+    bool is_direct_mock = ops_is_direct_mock(use_ops);
+    bool is_posix = ops_is_posix_coord(use_ops);
+    bool has_posix_dev = false;
+    dev_t p_dev = 0, p_rdev = 0;
+    bool any_vdsp_deferred = false;
+    bool xvp_closed_ok = (*xvp_fd_ptr < 0);
+
+    if (is_posix && *xvp_fd_ptr >= 0)
+        has_posix_dev = posix_qcoord_lookup_fd(*xvp_fd_ptr, &p_dev, &p_rdev);
+
+    /* Phase 1: Explicitly unmap non-deferred maps while xvp_fd is open. */
+    for (mi = 0u; mi < map_count; ++mi) {
+        if (map_defer_flags[mi])
+            continue;
+        if (maps[mi]->cpu_mapped || maps[mi]->vdsp_mapped ||
+            (maps[mi]->owns_dmabuf_fd && maps[mi]->dmabuf_fd >= 0)) {
+            bool unmapped = false;
+            int trc = unmap_dmabuf_internal(*xvp_fd_ptr, maps[mi], use_ops,
+                                            eintr_retries, &unmapped);
+            if (unmapped && unmap_count)
+                (*unmap_count)++;
+            if (trc == -EIO && exception_active)
+                *exception_active = true;
+            if (trc != 0) {
+                int err = (trc < 0) ? trc : -EPROTO;
+                record_cleanup_error(cleanup_err, cleanup_stage, err, mstages[mi]);
+                if (*primary_rc == 0) {
+                    *primary_rc = err;
+                    set_stage(primary_stage, mstages[mi]);
+                }
+            }
+        }
+    }
+
+    /*
+     * Phase 2: Release CPU mappings on deferred maps BEFORE closing xvp_fd.
+     * Non-deferred maps already attempted munmap in Phase 1; do not double-munmap.
+     * Only clear cpu_mapped if munmap_fn succeeds (P1-05).
+     */
+    for (mi = 0u; mi < map_count; ++mi) {
+        if (map_defer_flags[mi] && maps[mi]->cpu_mapped) {
+            int mrc = use_ops->munmap_fn(use_ops->user_ctx, maps[mi]->cpu_addr,
+                                         (size_t)maps[mi]->size);
+            if (mrc == 0) {
+                maps[mi]->cpu_mapped = false;
+                maps[mi]->cpu_addr = NULL;
+            } else {
+                int err = (mrc < 0) ? mrc : -EPROTO;
+                maps[mi]->last_cleanup_error = err;
+                record_cleanup_error(cleanup_err, cleanup_stage, err, "munmap");
+                if (*primary_rc == 0) {
+                    *primary_rc = err;
+                    set_stage(primary_stage, "munmap");
+                }
+            }
+        }
+        if (maps[mi]->vdsp_mapped)
+            any_vdsp_deferred = true;
+    }
+
+    /*
+     * Phase 3: Close xvp_fd BEFORE closing deferred DMA-BUF fds so kernel queue_release()
+     * can reset VDSP and run xvp_dma_buf_unmap_all() when this is the last open queue fd.
+     * If close(xvp_fd) fails, persist xvp_fd in the backend retry table (B3).
+     */
+    if (*xvp_fd_ptr >= 0) {
+        int crc = use_ops->close_fn(use_ops->user_ctx, *xvp_fd_ptr);
+        if (crc == 0) {
+            *xvp_fd_ptr = -1;
+            xvp_closed_ok = true;
+        } else {
+            int err = (crc < 0) ? crc : -EPROTO;
+            int rrc;
+            record_cleanup_error(cleanup_err, cleanup_stage, err, "close");
+            if (*primary_rc == 0) {
+                *primary_rc = err;
+                set_stage(primary_stage, "close");
+            }
+            xvp_closed_ok = false;
+            rrc = record_failed_queue_close_for_retry(
+                use_ops, *xvp_fd_ptr, has_posix_dev, p_dev, p_rdev,
+                custom_reserved_budget);
+            if (rrc != 0) {
+                record_cleanup_error(cleanup_err, cleanup_stage, rrc, "defer_queue_close");
+                if (cleanup_stage && strcmp(cleanup_stage, "close") == 0)
+                    set_stage(cleanup_stage, "close_defer_err");
+                if (*primary_rc == 0) {
+                    *primary_rc = rrc;
+                    set_stage(primary_stage, "defer_queue_close");
+                }
+            }
+            if (deferred_release_pending)
+                *deferred_release_pending = true;
+        }
+    }
+
+    if (any_vdsp_deferred && unmap_deferred_to_release)
+        *unmap_deferred_to_release = true;
+
+    /*
+     * Phase 4 (P1-04 + P1-05 + B2 + B3):
+     *   1. Only clear vdsp_mapped/iova/has_owner after underlying queue_release takeover is
+     *      CONFIRMED (last queue fd closed). While another queue fd holds the device open or
+     *      close(xvp_fd) failed, stash into the persistent retryable cleanup table.
+     *   2. For newly release-reclaimed or deferred maps with !vdsp_mapped && !cpu_mapped,
+     *      attempt close(dmabuf_fd).
+     *   3. Final residual sweep: if ANY unreleased state remains (surviving cpu_mapped after
+     *      munmap failure, unclosed dmabuf_fd after close failure, or unconfirmed vdsp_mapped),
+     *      ALWAYS persist the record into the retryable cleanup table so stack return NEVER
+     *      drops CPU mapping or DMA-BUF ownership records.
+     */
+    for (mi = 0u; mi < map_count; ++mi) {
+        bool was_vdsp_mapped = maps[mi]->vdsp_mapped;
+        bool pil_bound = map_pil_flags ? map_pil_flags[mi] : false;
+
+        if (was_vdsp_mapped) {
+            bool stashed = false;
+            if (is_direct_mock) {
+                xring_vdsp_mock_xvp_dev_t *m = (xring_vdsp_mock_xvp_dev_t *)use_ops->user_ctx;
+                int src = mock_stash_deferred_slot(
+                    m, maps[mi], !xvp_closed_ok, pil_bound, pil_func_id, &stashed);
+                if (src != 0) {
+                    record_cleanup_error(cleanup_err, cleanup_stage, src, "defer_reclaim");
+                    if (*primary_rc == 0) {
+                        *primary_rc = src;
+                        set_stage(primary_stage, "defer_reclaim");
+                    }
+                    if (deferred_release_pending)
+                        *deferred_release_pending = true;
+                    continue;
+                }
+                if (stashed) {
+                    if (deferred_release_pending)
+                        *deferred_release_pending = true;
+                    if (deferred_pending_count)
+                        (*deferred_pending_count)++;
+                    continue;
+                }
+            } else if (is_posix) {
+                bool must_stash = (!xvp_closed_ok || !has_posix_dev);
+                int src = posix_qcoord_stash_record(
+                    has_posix_dev, p_dev, p_rdev, !must_stash,
+                    maps[mi], pil_bound, pil_func_id,
+                    posix_reserved_budget, &stashed);
+                if (src != 0) {
+                    record_cleanup_error(cleanup_err, cleanup_stage, src, "defer_reclaim");
+                    if (*primary_rc == 0) {
+                        *primary_rc = src;
+                        set_stage(primary_stage, "defer_reclaim");
+                    }
+                    if (deferred_release_pending)
+                        *deferred_release_pending = true;
+                    continue;
+                }
+                if (stashed) {
+                    if (deferred_release_pending)
+                        *deferred_release_pending = true;
+                    if (deferred_pending_count)
+                        (*deferred_pending_count)++;
+                    continue;
+                }
+            } else if (!xvp_closed_ok) {
+                int src = custom_cleanup_stash_map(
+                    use_ops, maps[mi], *xvp_fd_ptr, pil_bound, pil_func_id,
+                    custom_reserved_budget);
+                if (src != 0) {
+                    record_cleanup_error(cleanup_err, cleanup_stage, src, "defer_reclaim");
+                    if (*primary_rc == 0) {
+                        *primary_rc = src;
+                        set_stage(primary_stage, "defer_reclaim");
+                    }
+                } else if (deferred_pending_count) {
+                    (*deferred_pending_count)++;
+                }
+                if (deferred_release_pending)
+                    *deferred_release_pending = true;
+                continue;
+            }
+
+            /* Underlying queue_release() takeover is confirmed. */
+            maps[mi]->vdsp_mapped = false;
+            maps[mi]->iova = 0u;
+            maps[mi]->has_owner = false;
+        }
+
+        /* Only close owned dmabuf_fd here for deferred or newly release-reclaimed maps (avoid double close). */
+        if ((map_defer_flags[mi] || was_vdsp_mapped) &&
+            maps[mi]->owns_dmabuf_fd && maps[mi]->dmabuf_fd >= 0 &&
+            !maps[mi]->vdsp_mapped && !maps[mi]->cpu_mapped) {
+            if (ops_uses_posix_close(use_ops)) {
+                int cerr = 0;
+                int dcrc = posix_close_dmabuf_once(
+                    &maps[mi]->dmabuf_fd, &maps[mi]->owns_dmabuf_fd,
+                    &maps[mi]->dmabuf_close_attempted,
+                    maps[mi]->has_dmabuf_id, maps[mi]->dmabuf_dev, maps[mi]->dmabuf_ino,
+                    &cerr);
+                if (dcrc != 0) {
+                    maps[mi]->dmabuf_close_error = cerr;
+                    maps[mi]->last_cleanup_error = cerr;
+                    record_cleanup_error(cleanup_err, cleanup_stage, cerr, "close_dmabuf");
+                    if (*primary_rc == 0) {
+                        *primary_rc = cerr;
+                        set_stage(primary_stage, "close_dmabuf");
+                    }
+                }
+            } else {
+                int dcrc = use_ops->close_fn(use_ops->user_ctx, maps[mi]->dmabuf_fd);
+                if (dcrc == 0) {
+                    maps[mi]->dmabuf_fd = -1;
+                    maps[mi]->owns_dmabuf_fd = false;
+                } else {
+                    int err = (dcrc < 0) ? dcrc : -EPROTO;
+                    maps[mi]->dmabuf_close_error = err;
+                    maps[mi]->last_cleanup_error = err;
+                    record_cleanup_error(cleanup_err, cleanup_stage, err, "close_dmabuf");
+                    if (*primary_rc == 0) {
+                        *primary_rc = err;
+                        set_stage(primary_stage, "close_dmabuf");
+                    }
+                }
+            }
+        }
+
+        /* B3: Persist ANY remaining unreleased CPU mapping or DMA-BUF fd into retryable cleanup table. */
+        if (maps[mi]->vdsp_mapped || maps[mi]->cpu_mapped ||
+            (maps[mi]->owns_dmabuf_fd && maps[mi]->dmabuf_fd >= 0)) {
+            bool stashed = false;
+            int src = 0;
+            if (is_direct_mock) {
+                xring_vdsp_mock_xvp_dev_t *m = (xring_vdsp_mock_xvp_dev_t *)use_ops->user_ctx;
+                src = mock_stash_deferred_slot(
+                    m, maps[mi], true, pil_bound, pil_func_id, &stashed);
+            } else if (is_posix) {
+                src = posix_qcoord_stash_record(
+                    has_posix_dev, p_dev, p_rdev, false,
+                    maps[mi], pil_bound, pil_func_id,
+                    posix_reserved_budget, &stashed);
+            } else {
+                src = custom_cleanup_stash_map(
+                    use_ops, maps[mi], *xvp_fd_ptr, pil_bound, pil_func_id,
+                    custom_reserved_budget);
+                stashed = (src == 0);
+            }
+            if (src != 0) {
+                record_cleanup_error(cleanup_err, cleanup_stage, src, "defer_reclaim");
+                if (*primary_rc == 0) {
+                    *primary_rc = src;
+                    set_stage(primary_stage, "defer_reclaim");
+                }
+            }
+            if (deferred_release_pending)
+                *deferred_release_pending = true;
+            if (stashed && deferred_pending_count)
+                (*deferred_pending_count)++;
+        }
+    }
 }
 
 /* ---------------- Shared ENQUEUE / WAIT / CANCEL State Machine ---------------- */
@@ -3135,10 +5295,12 @@ typedef struct {
     bool     wait_completed;
     bool     timed_out;
     bool     cancel_attempted;
+    bool     cancel_confirmed; /* true ONLY if first CANCEL returned 0 with status == 0 (dequeued pre-exec) */
     int      cancel_rc;
     uint32_t cancel_status;
     bool     cancel_busy;
     bool     drain_completed;
+    bool     drain_reply_valid; /* true if grace WAIT returned 0 with structurally valid reply matching msg_id */
     bool     defer_unmap;
     bool     exception_active;
     char     stage[32];
@@ -3191,13 +5353,20 @@ static int enqueue_wait_cancel_task(
         make_stage_name(out_st->stage, stage_prefix, "enqueue");
         return (rc < 0) ? rc : -EPROTO;
     }
+    /*
+     * B1: ENQUEUE ioctl returned 0, so the kernel may have accepted the task
+     * into execution even if the returned msg_id is malformed (0). Mark enqueued
+     * and defer_unmap immediately so PIL pil_map and in-flight buffers are
+     * conservatively deferred until confirmed release.
+     */
+    out_st->enqueued = true;
     if (task->msg_id == 0u) {
+        out_st->defer_unmap = true;
         make_stage_name(out_st->stage, stage_prefix, "enqueue");
         return -EPROTO;
     }
     submitted_msg_id = task->msg_id;
     out_st->msg_id = submitted_msg_id;
-    out_st->enqueued = true;
 
     start_ms = dev_monotonic_ms();
     for (attempt = 0u; attempt <= XRING_VDSP_DEV_MAX_EINTR_RETRIES; ++attempt) {
@@ -3248,7 +5417,12 @@ static int enqueue_wait_cancel_task(
             crc = call_ioctl_retry(use_ops, xvp_fd, XRING_VDSP_IOC_CANCEL, &cancel, eintr_retries);
             out_st->cancel_rc = crc;
             out_st->cancel_status = cancel.status;
-            if (crc == -EIO) {
+            if (crc == 0 && cancel.status == 0u) {
+                out_st->cancel_confirmed = true;
+            } else if (crc == 0 && cancel.status != 0u) {
+                /* Driver reported status != 0 despite rc == 0: treat as uncertain / SMMU-safe defer. */
+                out_st->defer_unmap = true;
+            } else if (crc == -EIO) {
                 out_st->exception_active = true;
                 out_st->defer_unmap = true;
             } else if (crc == -EBUSY) {
@@ -3260,7 +5434,14 @@ static int enqueue_wait_cancel_task(
                 task->priority = priority;
                 task->wait_time_ms = grace_ms;
                 grc = call_ioctl_retry(use_ops, xvp_fd, XRING_VDSP_IOC_WAIT, task, eintr_retries);
-                if (grc == 0 || grc == -ENOENT) {
+                if (grc == 0) {
+                    out_st->drain_completed = true;
+                    if (task->msg_id == submitted_msg_id &&
+                        task->cmds.cmd_num == 1u &&
+                        task->cmds.dsp_cmds[0].out_data_size <= XRING_VDSP_XVP_INLINE_OUTDATA_SZ) {
+                        out_st->drain_reply_valid = true;
+                    }
+                } else if (grc == -ENOENT) {
                     out_st->drain_completed = true;
                 } else if (grc == -EIO) {
                     out_st->exception_active = true;
@@ -3277,13 +5458,15 @@ static int enqueue_wait_cancel_task(
                     if (crc == -EIO) {
                         out_st->exception_active = true;
                         out_st->defer_unmap = true;
+                    } else if (crc == 0 && cancel.status != 0u) {
+                        out_st->defer_unmap = true;
                     } else if (crc != 0 && crc != -ENOENT) {
                         if (crc == -EBUSY)
                             out_st->cancel_busy = true;
                         out_st->defer_unmap = true;
                     }
                 }
-            } else if (crc != 0 && crc != -ENOENT) {
+            } else if (crc != -ENOENT) {
                 /*
                  * First CANCEL returned an unexpected error (e.g., exhausted -EINTR):
                  * task execution state is unknown, so fail SMMU-safe by deferring unmap
@@ -3298,8 +5481,7 @@ static int enqueue_wait_cancel_task(
     }
 
     if (task->msg_id != submitted_msg_id ||
-        task->cmds.cmd_num == 0u ||
-        task->cmds.cmd_num > XRING_VDSP_XVP_CMD_MAX_NUM ||
+        task->cmds.cmd_num != 1u ||
         task->cmds.dsp_cmds[0].out_data_size > XRING_VDSP_XVP_INLINE_OUTDATA_SZ) {
         make_stage_name(out_st->stage, stage_prefix, "reply");
         return -EPROTO;
@@ -3307,6 +5489,80 @@ static int enqueue_wait_cancel_task(
 
     out_st->wait_completed = true;
     return 0;
+}
+
+static int validate_open_diag_task_contract(const struct xring_vdsp_xvp_task_info *task)
+{
+    const struct xring_vdsp_xvp_cmd *cmd;
+    uint32_t expected_bufs = 0u;
+    uint32_t idx = 0u;
+
+    if (!task)
+        return -EINVAL;
+    if (task->cmds.cmd_type != XRING_VDSP_CMD_TYPE_OPEN_DIAG || task->cmds.cmd_num != 1u)
+        return -EPROTO;
+    cmd = &task->cmds.dsp_cmds[0];
+    if (cmd->in_data_size != XRING_VDSP_XRP_INLINE_HDR_SIZE ||
+        cmd->out_data_size != XRING_VDSP_XVP_INLINE_OUTDATA_SZ)
+        return -EPROTO;
+    if (cmd->com_param.input_num > 1u || cmd->com_param.output_num > 1u)
+        return -EINVAL;
+    expected_bufs = cmd->com_param.input_num + cmd->com_param.output_num;
+    if (cmd->buffer_num != expected_bufs || cmd->buffer_num > XRING_VDSP_XVP_INLINE_BUF_MAX)
+        return -EINVAL;
+    if (cmd->com_param.input_num == 1u) {
+        if (cmd->buffer[idx].flag != XRING_VDSP_XVP_FLAG_READ || cmd->buffer[idx].size == 0u)
+            return -EINVAL;
+        idx++;
+    }
+    if (cmd->com_param.output_num == 1u) {
+        if (cmd->buffer[idx].flag != XRING_VDSP_XVP_FLAG_WRITE || cmd->buffer[idx].size == 0u)
+            return -EINVAL;
+        idx++;
+    }
+    return (idx == cmd->buffer_num) ? 0 : -EINVAL;
+}
+
+static int validate_sram_pil_cmd_contract(const struct xring_vdsp_xvp_task_info *task)
+{
+    const struct xring_vdsp_xvp_cmd *cmd;
+    uint32_t i;
+
+    if (!task || task->cmds.cmd_num != 1u)
+        return -EPROTO;
+    cmd = &task->cmds.dsp_cmds[0];
+    if (cmd->buffer_num > XRING_VDSP_XVP_INLINE_BUF_MAX)
+        return -EINVAL;
+
+    switch (task->cmds.cmd_type) {
+    case XRING_VDSP_CMD_TYPE_HANDSHAKE_REQ:
+    case XRING_VDSP_CMD_TYPE_PIL_UNLOAD:
+        return (cmd->buffer_num == 0u) ? 0 : -EINVAL;
+    case XRING_VDSP_CMD_TYPE_PIL_REGISTER:
+        if (cmd->buffer_num != 1u ||
+            cmd->buffer[0].flag != XRING_VDSP_SRAM_BUF_FLAG_INOUT ||
+            cmd->buffer[0].size == 0u)
+            return -EINVAL;
+        return 0;
+    case XRING_VDSP_CMD_TYPE_RUN_OPS:
+        for (i = 0u; i < cmd->buffer_num; ++i) {
+            if (!XRING_VDSP_SRAM_BUF_FLAG_IS_VALID(cmd->buffer[i].flag) ||
+                cmd->buffer[i].size == 0u)
+                return -EINVAL;
+        }
+        if (cmd->buffer_num >= 1u && cmd->buffer[0].flag != XRING_VDSP_SRAM_BUF_FLAG_INPUT &&
+            cmd->buffer[0].flag != XRING_VDSP_SRAM_BUF_FLAG_INOUT)
+            return -EINVAL;
+        if (cmd->buffer_num >= 2u && cmd->buffer[1].flag != XRING_VDSP_SRAM_BUF_FLAG_OUTPUT &&
+            cmd->buffer[1].flag != XRING_VDSP_SRAM_BUF_FLAG_INOUT)
+            return -EINVAL;
+        if (cmd->buffer_num >= 3u && cmd->buffer[2].flag != XRING_VDSP_SRAM_BUF_FLAG_INPUT &&
+            cmd->buffer[2].flag != XRING_VDSP_SRAM_BUF_FLAG_INOUT)
+            return -EINVAL;
+        return 0;
+    default:
+        return -EPROTO;
+    }
 }
 
 XRING_VDSP_API int xring_vdsp_submit_and_wait(
@@ -3326,6 +5582,8 @@ XRING_VDSP_API int xring_vdsp_submit_and_wait(
     xring_vdsp_task_desc_t tdesc;
     task_ewc_state_t ewc;
     bool in_flight_defer_unmap = false;
+    size_t posix_reserved_budget = 0u;
+    size_t custom_reserved_budget = 0u;
     int rc = 0;
 
     if (!req || !out_report)
@@ -3370,6 +5628,17 @@ XRING_VDSP_API int xring_vdsp_submit_and_wait(
         out_report->error_code = -EPERM;
         return -EPERM;
     }
+    /* P1-02: Separate independent open-diagnostic XRP from stock sram.bin protocol. */
+    if (XRING_VDSP_CMD_TYPE_IS_STOCK_SRAM(req->cmd_type)) {
+        out_report->error_code = -EOPNOTSUPP;
+        set_stage(out_report->stage, "protocol_contract");
+        return -EOPNOTSUPP;
+    }
+    if (req->cmd_type != XRING_VDSP_CMD_TYPE_OPEN_DIAG) {
+        out_report->error_code = -EINVAL;
+        set_stage(out_report->stage, "protocol_contract");
+        return -EINVAL;
+    }
     if (req->in_len > 0u) {
         uint32_t tmp_al = 0u;
         int arc = xring_vdsp_dmabuf_aligned_size(req->in_len, 0u, &tmp_al);
@@ -3389,6 +5658,11 @@ XRING_VDSP_API int xring_vdsp_submit_and_wait(
     if ((req->in_len > 0u && !req->in_data) || (req->out_cap > 0u && !req->out_data)) {
         out_report->error_code = -EINVAL;
         return -EINVAL;
+    }
+    if (req->in_len > 0u && req->out_cap > 0u && req->out_cap < req->in_len) {
+        out_report->error_code = -ERANGE;
+        set_stage(out_report->stage, "validate");
+        return -ERANGE;
     }
 
     if (req->ops) {
@@ -3411,6 +5685,27 @@ XRING_VDSP_API int xring_vdsp_submit_and_wait(
         out_report->error_code = -ENOMEM;
         set_stage(out_report->stage, "alloc_task");
         return -ENOMEM;
+    }
+
+    /* B2/B3: Pre-reserve deferred/cleanup slots up front so teardown can NEVER fail with -ENOSPC/-ENOMEM. */
+    if (ops_is_posix_coord(use_ops)) {
+        rc = posix_qcoord_reserve_deferred(2u);
+        if (rc != 0) {
+            free(task);
+            out_report->error_code = rc;
+            set_stage(out_report->stage, "reserve_coord");
+            return rc;
+        }
+        posix_reserved_budget = 2u;
+    } else if (!ops_is_direct_mock(use_ops)) {
+        rc = custom_cleanup_reserve(3u);
+        if (rc != 0) {
+            free(task);
+            out_report->error_code = rc;
+            set_stage(out_report->stage, "reserve_coord");
+            return rc;
+        }
+        custom_reserved_budget = 3u;
     }
 
     /* 2. Open /dev/xvp_queue with hardened O_PATH + S_ISCHR + pinned reopen. */
@@ -3439,6 +5734,29 @@ XRING_VDSP_API int xring_vdsp_submit_and_wait(
         }
     }
 
+    /*
+     * P1-02: Refuse silently sending open-diagnostic cmd_type=0 + legacy 1/2
+     * buffer direction flags to a strict stock sram.bin backend (or unconfirmed
+     * live POSIX /dev/xvp_queue). Direct callers to handshake (0x21) / pil-run (0x31/0x41/0x51).
+     */
+    if (out_report->used_mock && use_ops->user_ctx) {
+        xring_vdsp_mock_xvp_dev_t *m = (xring_vdsp_mock_xvp_dev_t *)use_ops->user_ctx;
+        bool is_strict_sram = false;
+        pthread_mutex_lock(&m->lock);
+        is_strict_sram = m->strict_sram_cmd_dispatch;
+        pthread_mutex_unlock(&m->lock);
+        if (is_strict_sram) {
+            rc = -EOPNOTSUPP;
+            set_stage(out_report->stage, "backend_compat");
+            goto cleanup;
+        }
+    } else if ((!req->ops || req->ops->open_chr_fn == posix_open_chardev) &&
+               !req->allow_open_diag_on_posix) {
+        rc = -EOPNOTSUPP;
+        set_stage(out_report->stage, "backend_compat");
+        goto cleanup;
+    }
+
     /* 4. Allocate -> VDSP_IOCTL_MAP -> mmap -> SYNC(START|WRITE) -> fill -> SYNC(END|WRITE) for input. */
     if (req->in_len > 0u) {
         uint32_t in_crc = xring_vdsp_crc32(req->in_data, req->in_len);
@@ -3447,7 +5765,11 @@ XRING_VDSP_API int xring_vdsp_submit_and_wait(
         rc = alloc_map_mmap_buf(xvp_fd, heap_path, req->in_len, use_ops,
                                 &in_map, &out_report->eintr_retries,
                                 &out_report->map_count, &out_report->unmap_count,
-                                out_report->stage, "alloc_in", "map_in", "mmap_in");
+                                out_report->stage,
+                                &out_report->cleanup_error_code, out_report->cleanup_stage,
+                                &out_report->deferred_release_pending,
+                                &custom_reserved_budget,
+                                "alloc_in", "map_in", "mmap_in");
         if (rc != 0) {
             if (rc == -EIO)
                 out_report->exception_active = true;
@@ -3484,7 +5806,11 @@ XRING_VDSP_API int xring_vdsp_submit_and_wait(
         rc = alloc_map_mmap_buf(xvp_fd, heap_path, req->out_cap, use_ops,
                                 &out_map, &out_report->eintr_retries,
                                 &out_report->map_count, &out_report->unmap_count,
-                                out_report->stage, "alloc_out", "map_out", "mmap_out");
+                                out_report->stage,
+                                &out_report->cleanup_error_code, out_report->cleanup_stage,
+                                &out_report->deferred_release_pending,
+                                &custom_reserved_budget,
+                                "alloc_out", "map_out", "mmap_out");
         if (rc != 0) {
             if (rc == -EIO)
                 out_report->exception_active = true;
@@ -3572,6 +5898,11 @@ XRING_VDSP_API int xring_vdsp_submit_and_wait(
             set_stage(out_report->stage, "task_validate");
             goto cleanup;
         }
+        rc = validate_open_diag_task_contract(task);
+        if (rc != 0) {
+            set_stage(out_report->stage, "protocol_contract");
+            goto cleanup;
+        }
     }
 
     /* 7 & 8. Shared ENQUEUE -> WAIT (bounded EINTR + deadline) -> SMMU-safe CANCEL state machine. */
@@ -3599,6 +5930,10 @@ XRING_VDSP_API int xring_vdsp_submit_and_wait(
      * OS4 hpc_xrp_task.ko save_task_result() copies only task->cmds (+0x10)
      * from VDSP_COMM, leaving task->total_cycle (+0x0C) == 0 while VDSP
      * firmware populates dsp_cmds[0].profile_info.total_cycle / com_param.cycle.
+     *
+     * P1-01: Verify protocol cmd_type, cmd_status == 0, open-diagnostic inline
+     * envelope (magic, inline status == 0, valid length), and output DMA-BUF CRC-32
+     * before publishing any output bytes to the caller.
      */
     out_report->total_cycle = extract_task_cycles_dev(task);
     out_report->cmd_status = task->cmds.dsp_cmds[0].status;
@@ -3607,116 +5942,131 @@ XRING_VDSP_API int xring_vdsp_submit_and_wait(
         memcpy(out_report->inline_out, task->cmds.dsp_cmds[0].out_data,
                out_report->inline_out_size);
 
-    /* 9. SYNC(START|READ) -> CPU readback -> SYNC(END|READ) for output buffer. */
-    if (req->out_cap > 0u) {
-        rc = sync_dmabuf_internal(&out_map,
-                                  XRING_VDSP_DMA_BUF_SYNC_START | XRING_VDSP_DMA_BUF_SYNC_READ,
-                                  use_ops, &out_report->eintr_retries);
-        if (rc != 0) {
-            set_stage(out_report->stage, "sync_out_start");
-            goto cleanup;
-        }
-        out_report->sync_count++;
-
-        memcpy(req->out_data, out_map.cpu_addr, req->out_cap);
-
-        rc = sync_dmabuf_internal(&out_map,
-                                  XRING_VDSP_DMA_BUF_SYNC_END | XRING_VDSP_DMA_BUF_SYNC_READ,
-                                  use_ops, &out_report->eintr_retries);
-        if (rc != 0) {
+    if (task->cmds.cmd_type != req->cmd_type) {
+        if (req->out_cap > 0u && req->out_data)
             memset(req->out_data, 0, req->out_cap);
-            set_stage(out_report->stage, "sync_out_end");
+        rc = -EPROTO;
+        set_stage(out_report->stage, "reply_cmd_type");
+        goto cleanup;
+    }
+    if (out_report->cmd_status != 0u) {
+        if (req->out_cap > 0u && req->out_data)
+            memset(req->out_data, 0, req->out_cap);
+        rc = -EIO;
+        set_stage(out_report->stage, "reply_status");
+        goto cleanup;
+    }
+    if (out_report->inline_out_size != XRING_VDSP_XVP_INLINE_OUTDATA_SZ) {
+        if (req->out_cap > 0u && req->out_data)
+            memset(req->out_data, 0, req->out_cap);
+        rc = -EPROTO;
+        set_stage(out_report->stage, "reply_envelope");
+        goto cleanup;
+    }
+    {
+        uint32_t rep_magic = rd_le32_dev(out_report->inline_out + 0u);
+        uint32_t rep_inline_status = rd_le32_dev(out_report->inline_out + 4u);
+        uint32_t rep_valid_len = rd_le32_dev(out_report->inline_out + 8u);
+        uint32_t rep_crc32 = rd_le32_dev(out_report->inline_out + 12u);
+
+        if (rep_magic != XRING_VDSP_XRP_INLINE_MAGIC) {
+            if (req->out_cap > 0u && req->out_data)
+                memset(req->out_data, 0, req->out_cap);
+            rc = -EPROTO;
+            set_stage(out_report->stage, "reply_magic");
             goto cleanup;
         }
-        out_report->sync_count++;
-        out_report->out_bytes = req->out_cap;
-        out_report->out_crc32 = xring_vdsp_crc32(req->out_data, req->out_cap);
+        if (rep_inline_status != 0u) {
+            if (req->out_cap > 0u && req->out_data)
+                memset(req->out_data, 0, req->out_cap);
+            rc = -EIO;
+            set_stage(out_report->stage, "reply_inline_status");
+            goto cleanup;
+        }
+        if ((size_t)rep_valid_len > req->out_cap ||
+            (req->out_cap == 0u && (rep_valid_len != 0u || rep_crc32 != 0u)) ||
+            (req->in_len > 0u && req->out_cap > 0u && (size_t)rep_valid_len != req->in_len) ||
+            (req->in_len == 0u && rep_valid_len != 0u)) {
+            if (req->out_cap > 0u && req->out_data)
+                memset(req->out_data, 0, req->out_cap);
+            rc = -EPROTO;
+            set_stage(out_report->stage, "reply_len");
+            goto cleanup;
+        }
+
+        /* 9. SYNC(START|READ) -> CPU readback -> SYNC(END|READ) -> CRC-32 verification. */
+        if (req->out_cap > 0u) {
+            uint32_t calc_crc = 0u;
+            rc = sync_dmabuf_internal(&out_map,
+                                      XRING_VDSP_DMA_BUF_SYNC_START | XRING_VDSP_DMA_BUF_SYNC_READ,
+                                      use_ops, &out_report->eintr_retries);
+            if (rc != 0) {
+                memset(req->out_data, 0, req->out_cap);
+                set_stage(out_report->stage, "sync_out_start");
+                goto cleanup;
+            }
+            out_report->sync_count++;
+
+            if (rep_valid_len > 0u)
+                memcpy(req->out_data, out_map.cpu_addr, (size_t)rep_valid_len);
+            if (req->out_cap > (size_t)rep_valid_len)
+                memset(req->out_data + (size_t)rep_valid_len, 0,
+                       req->out_cap - (size_t)rep_valid_len);
+
+            rc = sync_dmabuf_internal(&out_map,
+                                      XRING_VDSP_DMA_BUF_SYNC_END | XRING_VDSP_DMA_BUF_SYNC_READ,
+                                      use_ops, &out_report->eintr_retries);
+            if (rc != 0) {
+                memset(req->out_data, 0, req->out_cap);
+                set_stage(out_report->stage, "sync_out_end");
+                goto cleanup;
+            }
+            out_report->sync_count++;
+
+            calc_crc = (rep_valid_len > 0u)
+                ? xring_vdsp_crc32(req->out_data, (size_t)rep_valid_len)
+                : 0u;
+            if (calc_crc != rep_crc32) {
+                memset(req->out_data, 0, req->out_cap);
+                rc = -EBADMSG;
+                set_stage(out_report->stage, "reply_crc");
+                goto cleanup;
+            }
+            out_report->out_bytes = (size_t)rep_valid_len;
+            out_report->out_crc32 = calc_crc;
+        }
     }
 
 cleanup:
     /*
-     * 10. Strict reverse-order teardown:
-     *   - Normal / canceled / drained: out_map (munmap -> UNMAP -> close) ->
-     *     in_map (munmap -> UNMAP -> close) -> close(xvp_fd) -> free(task).
-     *   - Un-cancelable in-flight (-EBUSY): munmap CPU mappings -> close(xvp_fd)
-     *     FIRST (triggers OS4 queue_release: hw_ops->reset() -> xvp_dma_buf_unmap_all()
-     *     without tearing down SMMU PTEs under live VDSP DMA) -> close(dmabuf_fd).
+     * 10. Strict reverse-order teardown with multi-queue deferred reclamation coordination
+     * and separate primary/cleanup error preservation (P1-04 + P1-05).
      */
     {
-        bool unmapped = false;
-        int trc;
+        xring_vdsp_dmabuf_map_t *maps[2];
+        const char *mstages[2] = {"unmap_out", "unmap_in"};
+        bool defer_flags[2];
 
-        if (in_flight_defer_unmap) {
-            if (out_map.cpu_mapped) {
-                (void)use_ops->munmap_fn(use_ops->user_ctx, out_map.cpu_addr, (size_t)out_map.size);
-                out_map.cpu_mapped = false;
-                out_map.cpu_addr = NULL;
-            }
-            if (in_map.cpu_mapped) {
-                (void)use_ops->munmap_fn(use_ops->user_ctx, in_map.cpu_addr, (size_t)in_map.size);
-                in_map.cpu_mapped = false;
-                in_map.cpu_addr = NULL;
-            }
-            if (xvp_fd >= 0) {
-                (void)use_ops->close_fn(use_ops->user_ctx, xvp_fd);
-                xvp_fd = -1;
-            }
-            if (out_map.vdsp_mapped || in_map.vdsp_mapped)
-                out_report->unmap_deferred_to_release = true;
-            out_map.vdsp_mapped = false;
-            out_map.iova = 0u;
-            out_map.has_owner = false;
-            in_map.vdsp_mapped = false;
-            in_map.iova = 0u;
-            in_map.has_owner = false;
-            if (out_map.owns_dmabuf_fd && out_map.dmabuf_fd >= 0) {
-                (void)use_ops->close_fn(use_ops->user_ctx, out_map.dmabuf_fd);
-                out_map.dmabuf_fd = -1;
-                out_map.owns_dmabuf_fd = false;
-            }
-            if (in_map.owns_dmabuf_fd && in_map.dmabuf_fd >= 0) {
-                (void)use_ops->close_fn(use_ops->user_ctx, in_map.dmabuf_fd);
-                in_map.dmabuf_fd = -1;
-                in_map.owns_dmabuf_fd = false;
-            }
-        } else {
-            if (out_map.cpu_mapped || out_map.vdsp_mapped ||
-                (out_map.owns_dmabuf_fd && out_map.dmabuf_fd >= 0)) {
-                trc = unmap_dmabuf_internal(xvp_fd, &out_map, use_ops,
-                                            &out_report->eintr_retries, &unmapped);
-                if (unmapped)
-                    out_report->unmap_count++;
-                if (trc == -EIO)
-                    out_report->exception_active = true;
-                if (trc != 0 && rc == 0) {
-                    rc = (trc < 0) ? trc : -EPROTO;
-                    set_stage(out_report->stage, "unmap_out");
-                }
-            }
-            if (in_map.cpu_mapped || in_map.vdsp_mapped ||
-                (in_map.owns_dmabuf_fd && in_map.dmabuf_fd >= 0)) {
-                unmapped = false;
-                trc = unmap_dmabuf_internal(xvp_fd, &in_map, use_ops,
-                                            &out_report->eintr_retries, &unmapped);
-                if (unmapped)
-                    out_report->unmap_count++;
-                if (trc == -EIO)
-                    out_report->exception_active = true;
-                if (trc != 0 && rc == 0) {
-                    rc = (trc < 0) ? trc : -EPROTO;
-                    set_stage(out_report->stage, "unmap_in");
-                }
-            }
-            if (xvp_fd >= 0) {
-                trc = use_ops->close_fn(use_ops->user_ctx, xvp_fd);
-                if (trc != 0 && rc == 0) {
-                    rc = (trc < 0) ? trc : -EPROTO;
-                    set_stage(out_report->stage, "close");
-                }
-            }
-        }
+        maps[0] = &out_map;
+        maps[1] = &in_map;
+        defer_flags[0] = in_flight_defer_unmap;
+        defer_flags[1] = in_flight_defer_unmap;
+
+        teardown_vdsp_maps_and_queue(
+            &xvp_fd, use_ops, maps, mstages, defer_flags, NULL, 2u, 0u,
+            &posix_reserved_budget,
+            &custom_reserved_budget,
+            &out_report->eintr_retries, &out_report->unmap_count,
+            &out_report->exception_active,
+            &out_report->unmap_deferred_to_release,
+            &out_report->deferred_release_pending,
+            &out_report->deferred_pending_count,
+            &rc, out_report->stage,
+            &out_report->cleanup_error_code, out_report->cleanup_stage);
     }
 
+    posix_qcoord_unreserve_deferred(posix_reserved_budget);
+    custom_cleanup_unreserve(custom_reserved_budget);
     free(task);
     out_report->error_code = rc;
     if (rc == 0) {
@@ -3756,6 +6106,7 @@ XRING_VDSP_API int xring_vdsp_handshake(
     int xvp_fd = -1;
     struct xring_vdsp_xvp_task_info *task = NULL;
     task_ewc_state_t ewc;
+    size_t custom_reserved_budget = 0u;
     int rc = 0;
 
     if (!req || !out_report)
@@ -3799,6 +6150,17 @@ XRING_VDSP_API int xring_vdsp_handshake(
         out_report->error_code = -ENOMEM;
         set_stage(out_report->stage, "alloc_task");
         return -ENOMEM;
+    }
+
+    if (!ops_is_direct_mock(use_ops) && !ops_is_posix_coord(use_ops)) {
+        rc = custom_cleanup_reserve(1u);
+        if (rc != 0) {
+            free(task);
+            out_report->error_code = rc;
+            set_stage(out_report->stage, "reserve_coord");
+            return rc;
+        }
+        custom_reserved_budget = 1u;
     }
 
     xvp_fd = call_open_retry(use_ops, dev_path, &out_report->node, &out_report->eintr_retries);
@@ -3860,12 +6222,33 @@ XRING_VDSP_API int xring_vdsp_handshake(
 
 cleanup:
     if (xvp_fd >= 0) {
-        int trc = use_ops->close_fn(use_ops->user_ctx, xvp_fd);
-        if (trc != 0 && rc == 0) {
-            rc = (trc < 0) ? trc : -EPROTO;
-            set_stage(out_report->stage, "close");
+        bool has_posix_dev = false;
+        dev_t p_dev = 0, p_rdev = 0;
+        int trc;
+        if (ops_is_posix_coord(use_ops))
+            has_posix_dev = posix_qcoord_lookup_fd(xvp_fd, &p_dev, &p_rdev);
+        trc = use_ops->close_fn(use_ops->user_ctx, xvp_fd);
+        if (trc != 0) {
+            int err = (trc < 0) ? trc : -EPROTO;
+            int rrc;
+            record_cleanup_error(&out_report->cleanup_error_code, out_report->cleanup_stage,
+                                 err, "close");
+            rrc = record_failed_queue_close_for_retry(
+                use_ops, xvp_fd, has_posix_dev, p_dev, p_rdev,
+                &custom_reserved_budget);
+            if (rrc != 0) {
+                record_cleanup_error(&out_report->cleanup_error_code, out_report->cleanup_stage,
+                                     rrc, "defer_queue_close");
+                if (strcmp(out_report->cleanup_stage, "close") == 0)
+                    set_stage(out_report->cleanup_stage, "close_defer_err");
+            }
+            if (rc == 0) {
+                rc = err;
+                set_stage(out_report->stage, "close");
+            }
         }
     }
+    custom_cleanup_unreserve(custom_reserved_budget);
     free(task);
     out_report->error_code = rc;
     if (rc == 0) {
@@ -3917,6 +6300,9 @@ XRING_VDSP_API int xring_vdsp_pil_run(
     struct xring_vdsp_xvp_task_info *task = NULL;
     task_ewc_state_t ewc;
     bool in_flight_defer_unmap = false;
+    bool pil_may_be_registered = false;
+    size_t posix_reserved_budget = 0u;
+    size_t custom_reserved_budget = 0u;
     int rc = 0;
 
     if (!req || !out_report)
@@ -4013,6 +6399,39 @@ XRING_VDSP_API int xring_vdsp_pil_run(
         out_report->error_code = -EINVAL;
         return -EINVAL;
     }
+    /*
+     * P1-03: Enforce open_pil_smoke buffer contract up front before touching hardware:
+     *   - Mode 1 (bufferless probe): in_len == 0 && out_cap == 0 && aux_len == 0
+     *   - Mode 2 (dual-buffer data op): in_len == out_cap in [1, 65536], aux_len == 0
+     */
+    if (!req->skip_exec && strcmp(eff_name, "open_pil_smoke") == 0) {
+        if (req->aux_len > 0u) {
+            set_detail(out_report->detail,
+                       "open_pil_smoke rejects aux buffer (only 0-buffer probe or 2-buffer data op)");
+            out_report->error_code = -EINVAL;
+            return -EINVAL;
+        }
+        if ((req->in_len > 0u) != (req->out_cap > 0u)) {
+            set_detail(out_report->detail,
+                       "open_pil_smoke requires either 0 buffers (probe) or 2 equal-length buffers");
+            out_report->error_code = -EINVAL;
+            return -EINVAL;
+        }
+        if (req->in_len > 0u) {
+            if (req->in_len != req->out_cap) {
+                set_detail(out_report->detail,
+                           "open_pil_smoke data op requires equal input and output lengths");
+                out_report->error_code = -EINVAL;
+                return -EINVAL;
+            }
+            if (req->in_len > XRING_VDSP_PIL_SMOKE_MAX_BYTES) {
+                set_detail(out_report->detail,
+                           "open_pil_smoke data op exceeds 65536-byte ceiling (no silent truncation)");
+                out_report->error_code = -ERANGE;
+                return -ERANGE;
+            }
+        }
+    }
     if (req->has_kernel_args) {
         out_report->used_kernel_args = true;
         memcpy(out_report->kernel_args, req->kernel_args, sizeof(out_report->kernel_args));
@@ -4086,6 +6505,27 @@ XRING_VDSP_API int xring_vdsp_pil_run(
         return -ENOMEM;
     }
 
+    /* B2/B3: Pre-reserve deferred/cleanup slots up front so teardown can NEVER fail with -ENOSPC/-ENOMEM. */
+    if (ops_is_posix_coord(use_ops)) {
+        rc = posix_qcoord_reserve_deferred(4u);
+        if (rc != 0) {
+            free(task);
+            out_report->error_code = rc;
+            set_stage(out_report->stage, "reserve_coord");
+            return rc;
+        }
+        posix_reserved_budget = 4u;
+    } else if (!ops_is_direct_mock(use_ops)) {
+        rc = custom_cleanup_reserve(5u);
+        if (rc != 0) {
+            free(task);
+            out_report->error_code = rc;
+            set_stage(out_report->stage, "reserve_coord");
+            return rc;
+        }
+        custom_reserved_budget = 5u;
+    }
+
     /* 2. Open /dev/xvp_queue & zero-mutation UNMAP ABI check. */
     xvp_fd = call_open_retry(use_ops, dev_path, &out_report->node, &out_report->eintr_retries);
     if (xvp_fd < 0) {
@@ -4140,7 +6580,11 @@ XRING_VDSP_API int xring_vdsp_pil_run(
     rc = alloc_map_mmap_buf(xvp_fd, heap_path, (size_t)pil_buf_bytes, use_ops,
                             &pil_map, &out_report->eintr_retries,
                             &out_report->map_count, &out_report->unmap_count,
-                            out_report->stage, "alloc_pil", "map_pil", "mmap_pil");
+                            out_report->stage,
+                            &out_report->cleanup_error_code, out_report->cleanup_stage,
+                            &out_report->deferred_release_pending,
+                            &custom_reserved_budget,
+                            "alloc_pil", "map_pil", "mmap_pil");
     if (rc != 0) {
         if (rc == -EIO)
             out_report->exception_active = true;
@@ -4193,12 +6637,50 @@ XRING_VDSP_API int xring_vdsp_pil_run(
         cmd->buffer[0].size = pil_buf_bytes;
         cmd->buffer[0].addr = pil_map.iova;
 
+        rc = validate_sram_pil_cmd_contract(task);
+        if (rc != 0) {
+            set_stage(out_report->stage, "register_contract");
+            goto cleanup;
+        }
+
         rc = enqueue_wait_cancel_task(xvp_fd, use_ops, task, req->priority, eff_timeout_ms,
                                       &out_report->eintr_retries, "register", &ewc);
         out_report->register_msg_id = ewc.msg_id;
         record_ewc_to_pil_report(&ewc, out_report, &in_flight_defer_unmap);
         if (rc != 0) {
             set_stage(out_report->stage, ewc.stage);
+            /*
+             * B1 (P1-04): If 0x31 was enqueued and NOT confirmed cancelled before execution:
+             *   - On late grace-WAIT success (drain_completed && drain_reply_valid with valid
+             *     cmd_type==0x31, status==0, fid>=1000): the PIL IS live on VDSP; record fid and
+             *     attempt confirmed 0x51 unload (or defer pil_map if unload is skipped/fails).
+             *   - On uncertain outcome (e.g. -ENOENT, stuck -EBUSY, unexpected cancel/reply):
+             *     conservatively assume PIL may still be registered and defer pil_map until
+             *     last queue fd close confirms queue_release().
+             */
+            if (ewc.enqueued && !ewc.cancel_confirmed) {
+                if (ewc.drain_completed && ewc.drain_reply_valid) {
+                    out_report->register_resp_cmd_type = task->cmds.cmd_type;
+                    out_report->register_cmd_status = task->cmds.dsp_cmds[0].status;
+                    if (task->cmds.cmd_type == XRING_VDSP_CMD_TYPE_PIL_REGISTER &&
+                        task->cmds.dsp_cmds[0].status == 0u &&
+                        task->cmds.dsp_cmds[0].out_data_size >= 4u) {
+                        uint32_t late_fid = rd_le32_dev(task->cmds.dsp_cmds[0].out_data);
+                        if (late_fid >= XRING_VDSP_PIL_CUSTOM_ID_BASE) {
+                            out_report->assigned_func_id = late_fid;
+                            out_report->register_ok = true;
+                            pil_may_be_registered = true;
+                            goto unload_and_cleanup;
+                        }
+                    }
+                    if (!(task->cmds.cmd_type == XRING_VDSP_CMD_TYPE_PIL_REGISTER &&
+                          task->cmds.dsp_cmds[0].status != 0u)) {
+                        pil_may_be_registered = true;
+                    }
+                } else {
+                    pil_may_be_registered = true;
+                }
+            }
             goto cleanup;
         }
 
@@ -4207,18 +6689,24 @@ XRING_VDSP_API int xring_vdsp_pil_run(
         if (task->cmds.cmd_type != XRING_VDSP_CMD_TYPE_PIL_REGISTER ||
             task->cmds.dsp_cmds[0].status != 0u ||
             task->cmds.dsp_cmds[0].out_data_size < 4u) {
+            if (!(task->cmds.cmd_type == XRING_VDSP_CMD_TYPE_PIL_REGISTER &&
+                  task->cmds.dsp_cmds[0].status != 0u)) {
+                pil_may_be_registered = true;
+            }
             rc = (task->cmds.dsp_cmds[0].status != 0u) ? -EIO : -EPROTO;
             set_stage(out_report->stage, "register_reply");
             goto cleanup;
         }
         fid = rd_le32_dev(task->cmds.dsp_cmds[0].out_data);
         if (fid < XRING_VDSP_PIL_CUSTOM_ID_BASE) {
+            pil_may_be_registered = true;
             rc = -EPROTO;
             set_stage(out_report->stage, "register_func_id");
             goto cleanup;
         }
         out_report->assigned_func_id = fid;
         out_report->register_ok = true;
+        pil_may_be_registered = true;
     }
 
     /* 5. Optional 0x41 custom PIL op execution (while pil_map stays VDSP-mapped). */
@@ -4232,7 +6720,11 @@ XRING_VDSP_API int xring_vdsp_pil_run(
             rc = alloc_map_mmap_buf(xvp_fd, heap_path, req->in_len, use_ops,
                                     &in_map, &out_report->eintr_retries,
                                     &out_report->map_count, &out_report->unmap_count,
-                                    out_report->stage, "alloc_in", "map_in", "mmap_in");
+                                    out_report->stage,
+                                    &out_report->cleanup_error_code, out_report->cleanup_stage,
+                                    &out_report->deferred_release_pending,
+                                    &custom_reserved_budget,
+                                    "alloc_in", "map_in", "mmap_in");
             if (rc != 0) {
                 if (rc == -EIO)
                     out_report->exception_active = true;
@@ -4266,7 +6758,11 @@ XRING_VDSP_API int xring_vdsp_pil_run(
             rc = alloc_map_mmap_buf(xvp_fd, heap_path, req->out_cap, use_ops,
                                     &out_map, &out_report->eintr_retries,
                                     &out_report->map_count, &out_report->unmap_count,
-                                    out_report->stage, "alloc_out", "map_out", "mmap_out");
+                                    out_report->stage,
+                                    &out_report->cleanup_error_code, out_report->cleanup_stage,
+                                    &out_report->deferred_release_pending,
+                                    &custom_reserved_budget,
+                                    "alloc_out", "map_out", "mmap_out");
             if (rc != 0) {
                 if (rc == -EIO)
                     out_report->exception_active = true;
@@ -4299,7 +6795,11 @@ XRING_VDSP_API int xring_vdsp_pil_run(
             rc = alloc_map_mmap_buf(xvp_fd, heap_path, req->aux_len, use_ops,
                                     &aux_map, &out_report->eintr_retries,
                                     &out_report->map_count, &out_report->unmap_count,
-                                    out_report->stage, "alloc_aux", "map_aux", "mmap_aux");
+                                    out_report->stage,
+                                    &out_report->cleanup_error_code, out_report->cleanup_stage,
+                                    &out_report->deferred_release_pending,
+                                    &custom_reserved_budget,
+                                    "alloc_aux", "map_aux", "mmap_aux");
             if (rc != 0) {
                 if (rc == -EIO)
                     out_report->exception_active = true;
@@ -4374,6 +6874,12 @@ XRING_VDSP_API int xring_vdsp_pil_run(
         }
         cmd->buffer_num = bidx;
 
+        rc = validate_sram_pil_cmd_contract(task);
+        if (rc != 0) {
+            set_stage(out_report->stage, "exec_contract");
+            goto unload_and_cleanup;
+        }
+
         rc = enqueue_wait_cancel_task(xvp_fd, use_ops, task, req->priority, eff_timeout_ms,
                                       &out_report->eintr_retries, "exec", &ewc);
         out_report->exec_msg_id = ewc.msg_id;
@@ -4397,9 +6903,23 @@ XRING_VDSP_API int xring_vdsp_pil_run(
             goto unload_and_cleanup;
         }
         if (out_report->exec_cmd_status != 0u) {
+            if (req->out_cap > 0u && req->out_data)
+                memset(req->out_data, 0, req->out_cap);
             rc = -EIO;
             set_stage(out_report->stage, "exec_status");
             goto unload_and_cleanup;
+        }
+        if (strcmp(eff_name, "open_pil_smoke") == 0) {
+            if (out_report->exec_inline_out_size != XRING_VDSP_XVP_INLINE_OUTDATA_SZ ||
+                rd_le32_dev(out_report->exec_inline_out + 0u) != XRING_VDSP_PIL_SMOKE_MAGIC ||
+                rd_le32_dev(out_report->exec_inline_out + 4u) != XRING_VDSP_PIL_OP_SMOKE_ID ||
+                rd_le32_dev(out_report->exec_inline_out + 12u) != out_report->assigned_func_id) {
+                if (req->out_cap > 0u && req->out_data)
+                    memset(req->out_data, 0, req->out_cap);
+                rc = -EPROTO;
+                set_stage(out_report->stage, "exec_reply");
+                goto unload_and_cleanup;
+            }
         }
 
         if (req->out_cap > 0u) {
@@ -4472,72 +6992,48 @@ unload_and_cleanup:
     }
 
 cleanup:
-    /* 7. Strict reverse-order teardown (SMMU-safe close(xvp_fd) first if any task stayed -EBUSY). */
+    /*
+     * 7. Strict reverse-order teardown with multi-queue deferred reclamation coordination
+     * and PIL-buffer/registered-PIL lifetime synchronization (P1-04 + P1-05):
+     *   - If any task stayed -EBUSY/in-flight, defer ALL mapped buffers to queue_release().
+     *   - If PIL remained registered (register_ok && !unload_ok, e.g. skip_unload or 0x51 failure),
+     *     defer pil_map to queue_release() so pil_map is NEVER unmapped under a live PIL slot.
+     */
     {
         xring_vdsp_dmabuf_map_t *maps[4];
         const char *mstages[4] = {"unmap_aux", "unmap_out", "unmap_in", "unmap_pil"};
-        size_t mi;
+        bool defer_flags[4];
+        bool pil_flags[4] = {false, false, false, false};
+        bool pil_still_registered =
+            ((out_report->register_ok || pil_may_be_registered) && !out_report->unload_ok);
 
         maps[0] = &aux_map;
         maps[1] = &out_map;
         maps[2] = &in_map;
         maps[3] = &pil_map;
 
-        if (in_flight_defer_unmap) {
-            bool any_vdsp_mapped = false;
-            for (mi = 0u; mi < 4u; ++mi) {
-                if (maps[mi]->cpu_mapped) {
-                    (void)use_ops->munmap_fn(use_ops->user_ctx, maps[mi]->cpu_addr,
-                                             (size_t)maps[mi]->size);
-                    maps[mi]->cpu_mapped = false;
-                    maps[mi]->cpu_addr = NULL;
-                }
-                if (maps[mi]->vdsp_mapped)
-                    any_vdsp_mapped = true;
-            }
-            if (xvp_fd >= 0) {
-                (void)use_ops->close_fn(use_ops->user_ctx, xvp_fd);
-                xvp_fd = -1;
-            }
-            if (any_vdsp_mapped)
-                out_report->unmap_deferred_to_release = true;
-            for (mi = 0u; mi < 4u; ++mi) {
-                maps[mi]->vdsp_mapped = false;
-                maps[mi]->iova = 0u;
-                maps[mi]->has_owner = false;
-                if (maps[mi]->owns_dmabuf_fd && maps[mi]->dmabuf_fd >= 0) {
-                    (void)use_ops->close_fn(use_ops->user_ctx, maps[mi]->dmabuf_fd);
-                    maps[mi]->dmabuf_fd = -1;
-                    maps[mi]->owns_dmabuf_fd = false;
-                }
-            }
-        } else {
-            for (mi = 0u; mi < 4u; ++mi) {
-                if (maps[mi]->cpu_mapped || maps[mi]->vdsp_mapped ||
-                    (maps[mi]->owns_dmabuf_fd && maps[mi]->dmabuf_fd >= 0)) {
-                    bool unmapped = false;
-                    int trc = unmap_dmabuf_internal(xvp_fd, maps[mi], use_ops,
-                                                    &out_report->eintr_retries, &unmapped);
-                    if (unmapped)
-                        out_report->unmap_count++;
-                    if (trc == -EIO)
-                        out_report->exception_active = true;
-                    if (trc != 0 && rc == 0) {
-                        rc = (trc < 0) ? trc : -EPROTO;
-                        set_stage(out_report->stage, mstages[mi]);
-                    }
-                }
-            }
-            if (xvp_fd >= 0) {
-                int trc = use_ops->close_fn(use_ops->user_ctx, xvp_fd);
-                if (trc != 0 && rc == 0) {
-                    rc = (trc < 0) ? trc : -EPROTO;
-                    set_stage(out_report->stage, "close");
-                }
-            }
-        }
+        defer_flags[0] = in_flight_defer_unmap;
+        defer_flags[1] = in_flight_defer_unmap;
+        defer_flags[2] = in_flight_defer_unmap;
+        defer_flags[3] = (in_flight_defer_unmap || pil_still_registered);
+        pil_flags[3] = pil_still_registered;
+
+        teardown_vdsp_maps_and_queue(
+            &xvp_fd, use_ops, maps, mstages, defer_flags, pil_flags, 4u,
+            out_report->assigned_func_id,
+            &posix_reserved_budget,
+            &custom_reserved_budget,
+            &out_report->eintr_retries, &out_report->unmap_count,
+            &out_report->exception_active,
+            &out_report->unmap_deferred_to_release,
+            &out_report->deferred_release_pending,
+            &out_report->deferred_pending_count,
+            &rc, out_report->stage,
+            &out_report->cleanup_error_code, out_report->cleanup_stage);
     }
 
+    posix_qcoord_unreserve_deferred(posix_reserved_budget);
+    custom_cleanup_unreserve(custom_reserved_budget);
     free(task);
     out_report->error_code = rc;
     if (rc == 0) {

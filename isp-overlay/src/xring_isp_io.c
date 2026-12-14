@@ -621,6 +621,320 @@ fail:
     return rc;
 }
 
+static unsigned char isp_ascii_tolower(unsigned char c)
+{
+    return (c >= 'A' && c <= 'Z') ? (unsigned char)(c + ('a' - 'A')) : c;
+}
+
+static bool isp_str_ieq(const char *a, const char *b)
+{
+    while (*a != '\0' && *b != '\0') {
+        if (isp_ascii_tolower((unsigned char)*a) != isp_ascii_tolower((unsigned char)*b))
+            return false;
+        ++a;
+        ++b;
+    }
+    return *a == '\0' && *b == '\0';
+}
+
+static bool isp_has_ext_ci(const char *name, const char *ext)
+{
+    size_t nlen = strlen(name);
+    size_t elen = strlen(ext);
+    if (nlen <= elen)
+        return false;
+    return isp_str_ieq(name + (nlen - elen), ext);
+}
+
+static bool isp_is_protected_base_name(const char *base)
+{
+    if (isp_has_ext_ci(base, ".wmfw") ||
+        isp_has_ext_ci(base, ".mbn") ||
+        isp_has_ext_ci(base, ".ta") ||
+        isp_has_ext_ci(base, ".fw") ||
+        isp_has_ext_ci(base, ".ko") ||
+        isp_has_ext_ci(base, ".so") ||
+        isp_has_ext_ci(base, ".elf"))
+        return true;
+    if (isp_str_ieq(base, "isp_firmware") ||
+        isp_str_ieq(base, "npu_fw.bin") ||
+        isp_str_ieq(base, "sram.bin") ||
+        isp_str_ieq(base, "vdsp_fw.bin"))
+        return true;
+    return false;
+}
+
+static int isp_probe_existing_protected_magic(int dirfd, const char *base)
+{
+    int fd = -1;
+    struct stat st;
+    uint8_t hdr[16];
+    size_t got = 0u;
+    int rc;
+
+    memset(&st, 0, sizeof(st));
+    rc = open_reg_file_pinned(dirfd, base, &fd, &st);
+    if (rc == -ENOENT)
+        return 0;
+    if (rc != 0)
+        return rc;
+
+    while (got < sizeof(hdr)) {
+        ssize_t r = read(fd, hdr + got, sizeof(hdr) - got);
+        if (r < 0) {
+            if (errno == EINTR)
+                continue;
+            rc = -errno;
+            close(fd);
+            return rc;
+        }
+        if (r == 0)
+            break;
+        got += (size_t)r;
+    }
+    close(fd);
+
+    if (got >= 4u && hdr[0] == 'W' && hdr[1] == 'M' && hdr[2] == 'F' && hdr[3] == 'W')
+        return -EPERM;
+    if (got >= 10u && memcmp(hdr, "XRING_CONT", 10u) == 0)
+        return -EPERM;
+    if (got >= 4u && hdr[0] == 0x7fu && hdr[1] == 'E' && hdr[2] == 'L' && hdr[3] == 'F')
+        return -EPERM;
+    return 0;
+}
+
+static int isp_check_protected_inputs(
+    const char *out_path,
+    const struct stat *out_dir_st,
+    const char *out_base,
+    bool out_exists,
+    const struct stat *out_st,
+    const char *const *inputs,
+    size_t input_count)
+{
+    size_t i;
+
+    if (!inputs || input_count == 0u)
+        return 0;
+
+    for (i = 0u; i < input_count; ++i) {
+        const char *in_p = inputs[i];
+        char in_dir[PATH_MAX];
+        char in_base[NAME_MAX + 1];
+        int in_dirfd = -1;
+        struct stat in_dir_st, in_st;
+
+        if (!in_p || in_p[0] == '\0')
+            continue;
+        if (strcmp(out_path, in_p) == 0)
+            return -EPERM;
+
+        if (split_parent_base(in_p, in_dir, sizeof(in_dir), in_base, sizeof(in_base)) == 0 &&
+            open_dir_nofollow(in_dir, &in_dirfd) == 0) {
+            if (fstat(in_dirfd, &in_dir_st) == 0 &&
+                in_dir_st.st_dev == out_dir_st->st_dev &&
+                in_dir_st.st_ino == out_dir_st->st_ino &&
+                strcmp(in_base, out_base) == 0) {
+                close(in_dirfd);
+                return -EPERM;
+            }
+            if (out_exists &&
+                fstatat(in_dirfd, in_base, &in_st, AT_SYMLINK_NOFOLLOW) == 0 &&
+                in_st.st_dev == out_st->st_dev &&
+                in_st.st_ino == out_st->st_ino) {
+                close(in_dirfd);
+                return -EPERM;
+            }
+            close(in_dirfd);
+        } else if (out_exists && lstat(in_p, &in_st) == 0) {
+            if (in_st.st_dev == out_st->st_dev && in_st.st_ino == out_st->st_ino)
+                return -EPERM;
+        }
+    }
+    return 0;
+}
+
+static int isp_validate_safe_target(
+    const char *out_path,
+    int dirfd,
+    const struct stat *out_dir_st,
+    const char *base_buf,
+    const xring_isp_write_opts_t *opts)
+{
+    struct stat out_st;
+    bool out_exists = false;
+    bool force = (opts->flags & XRING_ISP_WRITE_FLAG_FORCE) != 0u;
+    int rc;
+
+    memset(&out_st, 0, sizeof(out_st));
+    if (fstatat(dirfd, base_buf, &out_st, AT_SYMLINK_NOFOLLOW) == 0) {
+        if (S_ISLNK(out_st.st_mode))
+            return -ELOOP;
+        if (S_ISDIR(out_st.st_mode))
+            return -EISDIR;
+        if (!S_ISREG(out_st.st_mode))
+            return -EINVAL;
+        out_exists = true;
+    } else if (errno != ENOENT) {
+        return -errno;
+    }
+
+    rc = isp_check_protected_inputs(
+        out_path, out_dir_st, base_buf, out_exists, &out_st,
+        opts->protected_inputs, opts->protected_input_count);
+    if (rc != 0)
+        return rc;
+
+    if (isp_is_protected_base_name(base_buf))
+        return -EPERM;
+
+    if (out_exists) {
+        rc = isp_probe_existing_protected_magic(dirfd, base_buf);
+        if (rc != 0)
+            return rc;
+        if (!force)
+            return -EEXIST;
+    }
+    return 0;
+}
+
+static int isp_rename_noreplace_at(int dirfd, const char *tmp_buf, const char *base_buf)
+{
+#ifdef RENAME_NOREPLACE
+    if (renameat2(dirfd, tmp_buf, dirfd, base_buf, RENAME_NOREPLACE) == 0)
+        return 0;
+    if (errno != ENOSYS && errno != EINVAL)
+        return -errno;
+#endif
+    if (linkat(dirfd, tmp_buf, dirfd, base_buf, 0) != 0)
+        return -errno;
+    (void)unlinkat(dirfd, tmp_buf, 0);
+    return 0;
+}
+
+XRING_ISP_API int xring_isp_write_file_safe(
+    const char *path,
+    const uint8_t *data,
+    size_t len,
+    const xring_isp_write_opts_t *opts)
+{
+    xring_isp_write_opts_t eff_opts;
+    char dir_buf[PATH_MAX];
+    char base_buf[NAME_MAX + 1];
+    char tmp_buf[NAME_MAX + 1];
+    struct stat out_dir_st;
+    int dirfd = -1;
+    int tmpfd = -1;
+    int rc = 0;
+    unsigned attempt;
+    size_t off = 0u;
+    bool force;
+
+    if (!path || path[0] == '\0' || (!data && len > 0u))
+        return -EINVAL;
+
+    memset(&eff_opts, 0, sizeof(eff_opts));
+    if (opts) {
+        if ((opts->flags & ~XRING_ISP_WRITE_FLAG_FORCE) != 0u)
+            return -EINVAL;
+        if (opts->protected_input_count > 0u && !opts->protected_inputs)
+            return -EINVAL;
+        eff_opts = *opts;
+    }
+
+    rc = split_parent_base(path, dir_buf, sizeof(dir_buf), base_buf, sizeof(base_buf));
+    if (rc != 0)
+        return rc;
+
+    rc = open_dir_nofollow(dir_buf, &dirfd);
+    if (rc != 0)
+        return rc;
+
+    if (fstat(dirfd, &out_dir_st) != 0) {
+        rc = -errno;
+        close(dirfd);
+        return rc;
+    }
+
+    rc = isp_validate_safe_target(path, dirfd, &out_dir_st, base_buf, &eff_opts);
+    if (rc != 0) {
+        close(dirfd);
+        return rc;
+    }
+
+    for (attempt = 0u; attempt < 64u; ++attempt) {
+        unsigned seq = atomic_fetch_add_explicit(&g_isp_tmp_seq, 1u, memory_order_relaxed);
+        int n = snprintf(tmp_buf, sizeof(tmp_buf), ".xiso_%ld_%u.tmp",
+                         (long)getpid(), seq);
+        if (n <= 0 || (size_t)n >= sizeof(tmp_buf) || (size_t)n > (size_t)NAME_MAX) {
+            close(dirfd);
+            return -ENAMETOOLONG;
+        }
+        tmpfd = openat(dirfd, tmp_buf,
+                       O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK,
+                       0644);
+        if (tmpfd >= 0)
+            break;
+        if (errno != EEXIST) {
+            rc = -errno;
+            close(dirfd);
+            return rc;
+        }
+    }
+    if (tmpfd < 0) {
+        close(dirfd);
+        return -EEXIST;
+    }
+
+    while (off < len) {
+        ssize_t w = write(tmpfd, data + off, len - off);
+        if (w < 0) {
+            if (errno == EINTR)
+                continue;
+            rc = -errno;
+            goto fail;
+        }
+        if (w == 0) {
+            rc = -EIO;
+            goto fail;
+        }
+        off += (size_t)w;
+    }
+
+    if (close(tmpfd) != 0) {
+        tmpfd = -1;
+        rc = -errno;
+        goto fail;
+    }
+    tmpfd = -1;
+
+    rc = isp_validate_safe_target(path, dirfd, &out_dir_st, base_buf, &eff_opts);
+    if (rc != 0)
+        goto fail;
+
+    force = (eff_opts.flags & XRING_ISP_WRITE_FLAG_FORCE) != 0u;
+    if (!force) {
+        rc = isp_rename_noreplace_at(dirfd, tmp_buf, base_buf);
+        if (rc != 0)
+            goto fail;
+    } else {
+        if (renameat(dirfd, tmp_buf, dirfd, base_buf) != 0) {
+            rc = -errno;
+            goto fail;
+        }
+    }
+
+    close(dirfd);
+    return 0;
+
+fail:
+    if (tmpfd >= 0)
+        close(tmpfd);
+    (void)unlinkat(dirfd, tmp_buf, 0);
+    close(dirfd);
+    return rc;
+}
+
 static bool path_has_dotdot_segment(const char *path)
 {
     const char *p = path;

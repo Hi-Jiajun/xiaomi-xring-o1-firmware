@@ -1017,6 +1017,15 @@ XRING_CSDSP_API int xring_csdsp_parse_wmdr(
     bool have_payload_vbst = false;
     bool have_pay_emit_flag = false;
     bool pay_emit_vbst_reg = false;
+    bool have_open_pay_meta = false;
+    uint32_t open_pay_sr = 0u;
+    uint32_t open_pay_alg_id = 0u;
+    uint32_t open_pay_ver_raw = 0u;
+    bool have_vbst_blk_meta = false;
+    bool vbst_blk_conflict = false;
+    uint32_t vbst_blk_sr = 0u;
+    uint32_t vbst_blk_alg_id = 0u;
+    uint32_t vbst_blk_ver_raw = 0u;
     uint8_t pay_vbst_pct = 0u, pay_vbst_reg = 0u;
     uint16_t pay_vbst_mv = 0u;
     uint32_t min_vbst_reg = 0u;
@@ -1078,7 +1087,7 @@ XRING_CSDSP_API int xring_csdsp_parse_wmdr(
     pos = (size_t)hdr_len;
     while (pos < len) {
         uint16_t off, btype;
-        uint32_t alg_id, sr, blen;
+        uint32_t alg_id, alg_ver_raw, sr, blen;
         size_t pad, data_off;
         const uint8_t *bdata;
         bool is_mem = false, is_text = false;
@@ -1098,7 +1107,7 @@ XRING_CSDSP_API int xring_csdsp_parse_wmdr(
         off = rd_le16(buf + pos);
         btype = rd_le16(buf + pos + 2u);
         alg_id = rd_le32(buf + pos + 4u);
-        /* ver at pos + 8 is alg_ver << 8 */
+        alg_ver_raw = rd_le32(buf + pos + 8u); /* alg_ver << 8 */
         sr = rd_le32(buf + pos + 12u);
         blen = rd_le32(buf + pos + 16u);
 
@@ -1203,7 +1212,6 @@ XRING_CSDSP_API int xring_csdsp_parse_wmdr(
              * and writes memory blocks regardless of sr; check overlaps across the real target.
              */
             uint32_t span_alg = (btype == XRING_WMDR_TYPE_ABSOLUTE) ? 0u : alg_id;
-            (void)sr;
             rc = span_check_and_push(&spans, &span_cnt, &span_cap,
                                      btype, span_alg, 0u, (uint64_t)off, (uint64_t)blen);
             if (rc != 0) {
@@ -1224,6 +1232,7 @@ XRING_CSDSP_API int xring_csdsp_parse_wmdr(
             }
 
             if (btype == XRING_WMDR_TYPE_ABSOLUTE) {
+                uint32_t prev_vbst_writes = sum.vbst_reg_writes;
                 rc = scan_vbst_reg_write((uint32_t)off, bdata, blen,
                                          &sum.vbst_reg_writes, &min_vbst_reg,
                                          &sum.max_vbst_reg_code,
@@ -1231,9 +1240,22 @@ XRING_CSDSP_API int xring_csdsp_parse_wmdr(
                                          err_buf, err_cap);
                 if (rc != 0)
                     goto out;
+                if (sum.vbst_reg_writes > prev_vbst_writes) {
+                    if (!have_vbst_blk_meta) {
+                        have_vbst_blk_meta = true;
+                        vbst_blk_alg_id = alg_id;
+                        vbst_blk_ver_raw = alg_ver_raw;
+                        vbst_blk_sr = sr;
+                    } else if (vbst_blk_alg_id != alg_id ||
+                               vbst_blk_ver_raw != alg_ver_raw ||
+                               vbst_blk_sr != sr) {
+                        vbst_blk_conflict = true;
+                    }
+                }
             } else if (btype == XRING_WMFW_ADSP2_XM && blen >= 4u) {
                 if (memcmp(bdata, XRING_CS35L43_OPEN_MAGIC, 4u) == 0) {
                     uint32_t bcnt = 0u;
+                    uint32_t pay_sr;
                     if (sum.has_open_tuning || sum.has_open_wavetable) {
                         set_err(err_buf, err_cap, "duplicate independent payload block");
                         rc = -EBADMSG;
@@ -1253,7 +1275,37 @@ XRING_CSDSP_API int xring_csdsp_parse_wmdr(
                         have_payload_vbst = true;
                         have_pay_emit_flag = true;
                         pay_emit_vbst_reg = (rd_le16(bdata + 46u) & 1u) != 0u;
+                    } else if (blen < sizeof(xring_cs35l43_open_hdr_t)) {
+                        set_err(err_buf, err_cap, "X35T payload truncated (%u < 64)", blen);
+                        rc = -EOVERFLOW;
+                        goto out;
                     }
+                    if ((alg_ver_raw & 0xFFu) != 0u) {
+                        set_err(err_buf, err_cap,
+                                "X35T WMDR block alg_ver field 0x%08x has non-zero low byte",
+                                alg_ver_raw);
+                        rc = -EBADMSG;
+                        goto out;
+                    }
+                    if (sum.fw_ver == 0u || ((alg_ver_raw >> 8) & 0x00FFFFFFu) != sum.fw_ver) {
+                        set_err(err_buf, err_cap,
+                                "X35T WMDR block alg_ver 0x%06x disagrees with file fw_ver 0x%06x",
+                                (alg_ver_raw >> 8) & 0x00FFFFFFu, sum.fw_ver);
+                        rc = -EBADMSG;
+                        goto out;
+                    }
+                    pay_sr = rd_le32(bdata + 12u);
+                    if (sr == 0u || sr != pay_sr) {
+                        set_err(err_buf, err_cap,
+                                "X35T WMDR block sr %u disagrees with X35T payload sample_rate_hz %u",
+                                sr, pay_sr);
+                        rc = -EBADMSG;
+                        goto out;
+                    }
+                    have_open_pay_meta = true;
+                    open_pay_sr = pay_sr;
+                    open_pay_alg_id = alg_id;
+                    open_pay_ver_raw = alg_ver_raw;
                     if (sum.detected_target != XRING_CSDSP_TARGET_AUTO &&
                         sum.detected_target != XRING_CSDSP_TARGET_CS35L43) {
                         set_err(err_buf, err_cap, "X35T payload conflicts with detected target");
@@ -1265,6 +1317,7 @@ XRING_CSDSP_API int xring_csdsp_parse_wmdr(
                     sum.open_band_or_wave_count = bcnt;
                 } else if (memcmp(bdata, XRING_CS40L26_OPEN_MAGIC, 4u) == 0) {
                     uint32_t wcnt = 0u;
+                    uint32_t pay_sr;
                     if (sum.has_open_tuning || sum.has_open_wavetable) {
                         set_err(err_buf, err_cap, "duplicate independent payload block");
                         rc = -EBADMSG;
@@ -1284,7 +1337,37 @@ XRING_CSDSP_API int xring_csdsp_parse_wmdr(
                         have_payload_vbst = true;
                         have_pay_emit_flag = true;
                         pay_emit_vbst_reg = (rd_le16(bdata + 30u) & 1u) != 0u;
+                    } else if (blen < sizeof(xring_cs40l26_open_hdr_t)) {
+                        set_err(err_buf, err_cap, "X40W payload truncated (%u < 48)", blen);
+                        rc = -EOVERFLOW;
+                        goto out;
                     }
+                    if ((alg_ver_raw & 0xFFu) != 0u) {
+                        set_err(err_buf, err_cap,
+                                "X40W WMDR block alg_ver field 0x%08x has non-zero low byte",
+                                alg_ver_raw);
+                        rc = -EBADMSG;
+                        goto out;
+                    }
+                    if (sum.fw_ver == 0u || ((alg_ver_raw >> 8) & 0x00FFFFFFu) != sum.fw_ver) {
+                        set_err(err_buf, err_cap,
+                                "X40W WMDR block alg_ver 0x%06x disagrees with file fw_ver 0x%06x",
+                                (alg_ver_raw >> 8) & 0x00FFFFFFu, sum.fw_ver);
+                        rc = -EBADMSG;
+                        goto out;
+                    }
+                    pay_sr = rd_le32(bdata + 8u);
+                    if (sr == 0u || sr != pay_sr) {
+                        set_err(err_buf, err_cap,
+                                "X40W WMDR block sr %u disagrees with X40W payload sample_rate_hz %u",
+                                sr, pay_sr);
+                        rc = -EBADMSG;
+                        goto out;
+                    }
+                    have_open_pay_meta = true;
+                    open_pay_sr = pay_sr;
+                    open_pay_alg_id = alg_id;
+                    open_pay_ver_raw = alg_ver_raw;
                     if (sum.detected_target != XRING_CSDSP_TARGET_AUTO &&
                         sum.detected_target != XRING_CSDSP_TARGET_CS40L26) {
                         set_err(err_buf, err_cap, "X40W payload conflicts with detected target");
@@ -1330,6 +1413,20 @@ XRING_CSDSP_API int xring_csdsp_parse_wmdr(
         if (!expected_ok) {
             set_err(err_buf, err_cap,
                     "XRING_CSDSP_V1 metadata missing matching independent X35T/X40W payload");
+            rc = -EBADMSG;
+            goto out;
+        }
+    }
+
+    if (have_open_pay_meta && have_vbst_blk_meta) {
+        if (vbst_blk_conflict ||
+            vbst_blk_alg_id != open_pay_alg_id ||
+            vbst_blk_ver_raw != open_pay_ver_raw ||
+            vbst_blk_sr != open_pay_sr) {
+            set_err(err_buf, err_cap,
+                    "WMDR VBST_CTL_1 block header (alg=0x%x ver=0x%08x sr=%u) disagrees with open payload (alg=0x%x ver=0x%08x sr=%u)",
+                    vbst_blk_alg_id, vbst_blk_ver_raw, vbst_blk_sr,
+                    open_pay_alg_id, open_pay_ver_raw, open_pay_sr);
             rc = -EBADMSG;
             goto out;
         }

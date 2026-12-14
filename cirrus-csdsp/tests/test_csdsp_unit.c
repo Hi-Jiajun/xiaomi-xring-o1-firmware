@@ -740,6 +740,302 @@ static void test_cs35l43_safety_and_roundtrip(void)
         free(bs);
     }
 
+    /* ALL-P0-08 regression: cascaded high-Q inter-pole peak (fs=48000 Hz, two Q=24 LPFs at
+     * 970 Hz & 1000 Hz, band gain 0 dB, master gain -51 dB -> +0.49255 dB at ~982.75 Hz)
+     * MUST be rejected on config parse, validate_cfg, build_wmdr, AND re-signed WMDR readback,
+     * while the safely attenuated -52 dB variant (-0.51 dB peak) MUST pass end-to-end. */
+    {
+        xring_cs35l43_cfg_t cc;
+        xring_biquad_f64_t bq0, bq1, qbqs[2];
+        xring_biquad_q21_t q0, q1;
+        double peak_sq = 0.0, peak_omega = 0.0, peak_hz = 0.0, peak_db = 0.0;
+        double master51 = xring_csdsp_db_to_linear(-51.0);
+        uint8_t *w_ok = NULL, *w_bad = NULL;
+        size_t l_ok = 0u, l_bad = 0u, pos = 0u;
+        const char *bad_kv =
+            "profile_name = cascade_interpole_ce\n"
+            "sample_rate_hz = 48000\n"
+            "vbst_pct = 50\n"
+            "master_gain_mdb = -51000\n"
+            "calr_mohm = 7000\n"
+            "[band]\n"
+            "type = lowpass\n"
+            "freq_hz = 970.0\n"
+            "q = 24.0\n"
+            "gain_db = 0.0\n"
+            "[band]\n"
+            "type = lowpass\n"
+            "freq_hz = 1000.0\n"
+            "q = 24.0\n"
+            "gain_db = 0.0\n";
+        const char *bad_json =
+            "{\"profile_name\":\"cascade_interpole_ce\",\"sample_rate_hz\":48000,"
+            "\"vbst_pct\":50,\"master_gain_mdb\":-51000,\"calr_mohm\":7000,"
+            "\"bands\":["
+            "{\"type\":\"lowpass\",\"freq_hz\":970.0,\"q\":24.0,\"gain_db\":0.0},"
+            "{\"type\":\"lowpass\",\"freq_hz\":1000.0,\"q\":24.0,\"gain_db\":0.0}]}";
+
+        /* Direct quantized cascade upper-bound verification around 982.75 Hz. */
+        CHECK(xring_csdsp_biquad_design_rbj(XRING_BIQUAD_LOWPASS, 48000u, 970.0, 24.0, 0.0, &bq0) == 0);
+        CHECK(xring_csdsp_biquad_design_rbj(XRING_BIQUAD_LOWPASS, 48000u, 1000.0, 24.0, 0.0, &bq1) == 0);
+        CHECK(xring_csdsp_biquad_quantize_q21(&bq0, &q0) == 0);
+        CHECK(xring_csdsp_biquad_quantize_q21(&bq1, &q1) == 0);
+        qbqs[0] = (xring_biquad_f64_t){
+            (double)q0.b0 / XRING_CSDSP_Q21_SCALE, (double)q0.b1 / XRING_CSDSP_Q21_SCALE,
+            (double)q0.b2 / XRING_CSDSP_Q21_SCALE, (double)q0.a1 / XRING_CSDSP_Q21_SCALE,
+            (double)q0.a2 / XRING_CSDSP_Q21_SCALE
+        };
+        qbqs[1] = (xring_biquad_f64_t){
+            (double)q1.b0 / XRING_CSDSP_Q21_SCALE, (double)q1.b1 / XRING_CSDSP_Q21_SCALE,
+            (double)q1.b2 / XRING_CSDSP_Q21_SCALE, (double)q1.a1 / XRING_CSDSP_Q21_SCALE,
+            (double)q1.a2 / XRING_CSDSP_Q21_SCALE
+        };
+        CHECK(xring_csdsp_biquad_cascade_max_mag_sq(qbqs, 2u, master51 * master51, 1.0,
+                                                    &peak_sq, &peak_omega) == -ERANGE);
+        peak_hz = peak_omega * 48000.0 / (2.0 * XRING_CSDSP_PI);
+        peak_db = 10.0 * log10(peak_sq);
+        CHECK(peak_sq > 1.0 && peak_db > 0.05 && peak_hz > 970.0 && peak_hz < 1000.0);
+
+        /* Verify exact 982.75 Hz magnitude matches Codex +0.49255 dB counterexample. */
+        {
+            double om982 = 2.0 * XRING_CSDSP_PI * 982.75 / 48000.0;
+            double h982 = master51 * master51 *
+                          xring_csdsp_biquad_mag_sq(&qbqs[0], om982) *
+                          xring_csdsp_biquad_mag_sq(&qbqs[1], om982);
+            double db982 = 10.0 * log10(h982);
+            CHECK(db982 > 0.45 && db982 < 0.55);
+        }
+
+        /* Generation path: parse_config (KV + JSON), validate_cfg, and build_wmdr MUST reject. */
+        CHECK(xring_csdsp_cs35l43_parse_config(bad_kv, strlen(bad_kv), &cc, err, sizeof(err)) == -ERANGE);
+        CHECK(xring_csdsp_cs35l43_parse_config(bad_json, strlen(bad_json), &cc, err, sizeof(err)) == -ERANGE);
+
+        xring_csdsp_cs35l43_cfg_init_safe(&cc);
+        cc.sample_rate_hz = 48000u;
+        cc.master_gain_mdb = -51000;
+        cc.band_count = 2u;
+        cc.bands[0] = (xring_cs35l43_band_cfg_t){XRING_BIQUAD_LOWPASS, 970.0, 24.0, 0.0};
+        cc.bands[1] = (xring_cs35l43_band_cfg_t){XRING_BIQUAD_LOWPASS, 1000.0, 24.0, 0.0};
+        CHECK(xring_csdsp_cs35l43_validate_cfg(&cc, err, sizeof(err)) == -ERANGE);
+        CHECK(xring_csdsp_cs35l43_build_wmdr(&cc, &w_bad, &l_bad, err, sizeof(err)) == -ERANGE);
+        CHECK(w_bad == NULL && l_bad == 0u);
+
+        /* Safely attenuated -52 dB variant (-0.51 dB peak) MUST build and validate cleanly. */
+        cc.master_gain_mdb = -52000;
+        CHECK(xring_csdsp_cs35l43_validate_cfg(&cc, err, sizeof(err)) == 0);
+        CHECK(xring_csdsp_cs35l43_build_wmdr(&cc, &w_ok, &l_ok, err, sizeof(err)) == 0);
+        CHECK(xring_csdsp_parse_wmdr(w_ok, l_ok, XRING_CSDSP_TARGET_CS35L43,
+                                     XRING_CSDSP_VAL_DEFAULT_VALIDATE | XRING_CSDSP_VAL_REQUIRE_OPEN_META,
+                                     NULL, err, sizeof(err)) == 0);
+
+        /* Readback path: forge a valid-CRC WMDR raising master_gain_mdb to -51000 -> MUST reject! */
+        {
+            uint8_t *atk = (uint8_t *)malloc(l_ok);
+            bool found = false;
+            CHECK(atk != NULL);
+            memcpy(atk, w_ok, l_ok);
+            for (pos = 0u; pos + 64u + 2u * 40u <= l_ok; ++pos) {
+                if (memcmp(atk + pos, "X35T", 4u) == 0) {
+                    size_t plen = 64u + 2u * 40u;
+                    int32_t m51 = -51000;
+                    uint32_t u51 = 0u, pcrc;
+                    memcpy(&u51, &m51, sizeof(u51));
+                    wr_le32(atk + pos + 16u, u51);
+                    pcrc = xring_csdsp_crc32_update(0u, atk + pos, 60u);
+                    pcrc = xring_csdsp_crc32_update(pcrc, atk + pos + 64u, plen - 64u);
+                    wr_le32(atk + pos + 60u, pcrc);
+                    found = true;
+                    break;
+                }
+            }
+            CHECK(found);
+            patch_open_meta_crc(atk, l_ok);
+            CHECK(xring_csdsp_cs35l43_validate_open_payload(
+                      atk + pos, 64u + 2u * 40u, NULL, NULL, NULL, NULL, err, sizeof(err)) == -ERANGE);
+            CHECK(xring_csdsp_parse_wmdr(atk, l_ok, XRING_CSDSP_TARGET_CS35L43,
+                                         XRING_CSDSP_VAL_DEFAULT_VALIDATE | XRING_CSDSP_VAL_REQUIRE_OPEN_META,
+                                         NULL, err, sizeof(err)) == -ERANGE);
+            free(atk);
+        }
+        free(w_ok);
+
+        /* Direct cascade checker negative & edge checks: unstable pole, 0-band, strict 1.0 ceiling,
+         * and millidecibel Codex boundary (-51.489 dB / -51.492 dB reject vs -51.493 dB pass). */
+        {
+            xring_biquad_f64_t unst = {1.0, 0.0, 0.0, 0.0, 1.0};
+            xring_biquad_f64_t flat0 = {1.0, 0.0, 0.0, 0.0, 0.0};
+            double m_edge = xring_csdsp_db_to_linear(-51.48);
+            double m_rej = xring_csdsp_db_to_linear(-51.489);
+            double m_rej_tight = xring_csdsp_db_to_linear(-51.492);
+            double m_ok = xring_csdsp_db_to_linear(-51.493);
+            double pk_mdb = 0.0, om_mdb = 0.0, db_mdb = 0.0;
+            uint8_t *w_mdb = NULL;
+            size_t l_mdb = 0u;
+            xring_cs35l43_cfg_t c_zero;
+            uint8_t *w_zero = NULL;
+            size_t l_zero = 0u;
+            const char *mdb_rej_kv =
+                "profile_name = cascade_mdb_rej\n"
+                "sample_rate_hz = 48000\n"
+                "vbst_pct = 50\n"
+                "master_gain_mdb = -51489\n"
+                "calr_mohm = 7000\n"
+                "[band]\ntype = lowpass\nfreq_hz = 970.0\nq = 24.0\ngain_db = 0.0\n"
+                "[band]\ntype = lowpass\nfreq_hz = 1000.0\nq = 24.0\ngain_db = 0.0\n";
+            const char *mdb_rej_tight_kv =
+                "profile_name = cascade_mdb_rej_51492\n"
+                "sample_rate_hz = 48000\n"
+                "vbst_pct = 50\n"
+                "master_gain_mdb = -51492\n"
+                "calr_mohm = 7000\n"
+                "[band]\ntype = lowpass\nfreq_hz = 970.0\nq = 24.0\ngain_db = 0.0\n"
+                "[band]\ntype = lowpass\nfreq_hz = 1000.0\nq = 24.0\ngain_db = 0.0\n";
+            const char *mdb_ok_kv =
+                "profile_name = cascade_mdb_ok\n"
+                "sample_rate_hz = 48000\n"
+                "vbst_pct = 50\n"
+                "master_gain_mdb = -51493\n"
+                "calr_mohm = 7000\n"
+                "[band]\ntype = lowpass\nfreq_hz = 970.0\nq = 24.0\ngain_db = 0.0\n"
+                "[band]\ntype = lowpass\nfreq_hz = 1000.0\nq = 24.0\ngain_db = 0.0\n";
+
+            const char *mdb_rej_json =
+                "{\"profile_name\":\"cascade_mdb_rej\",\"sample_rate_hz\":48000,"
+                "\"vbst_pct\":50,\"master_gain_db\":-51.489,\"calr_mohm\":7000,"
+                "\"bands\":["
+                "{\"type\":\"lowpass\",\"freq_hz\":970.0,\"q\":24.0,\"gain_db\":0.0},"
+                "{\"type\":\"lowpass\",\"freq_hz\":1000.0,\"q\":24.0,\"gain_db\":0.0}]}";
+            const char *mdb_rej_tight_json =
+                "{\"profile_name\":\"cascade_mdb_rej_51492\",\"sample_rate_hz\":48000,"
+                "\"vbst_pct\":50,\"master_gain_db\":-51.492,\"calr_mohm\":7000,"
+                "\"bands\":["
+                "{\"type\":\"lowpass\",\"freq_hz\":970.0,\"q\":24.0,\"gain_db\":0.0},"
+                "{\"type\":\"lowpass\",\"freq_hz\":1000.0,\"q\":24.0,\"gain_db\":0.0}]}";
+            const char *mdb_ok_json =
+                "{\"profile_name\":\"cascade_mdb_ok\",\"sample_rate_hz\":48000,"
+                "\"vbst_pct\":50,\"master_gain_db\":-51.493,\"calr_mohm\":7000,"
+                "\"bands\":["
+                "{\"type\":\"lowpass\",\"freq_hz\":970.0,\"q\":24.0,\"gain_db\":0.0},"
+                "{\"type\":\"lowpass\",\"freq_hz\":1000.0,\"q\":24.0,\"gain_db\":0.0}]}";
+
+            CHECK(xring_csdsp_biquad_cascade_max_mag_sq(&unst, 1u, 1.0, 1.0, NULL, NULL) == -ERANGE);
+            CHECK(xring_csdsp_biquad_cascade_max_mag_sq(NULL, 0u, 1.0, 1.0, NULL, NULL) == 0);
+            CHECK(xring_csdsp_biquad_cascade_max_mag_sq(NULL, 0u, 1.0001, 1.0, NULL, NULL) == -ERANGE);
+            CHECK(xring_csdsp_biquad_cascade_max_mag_sq(&flat0, 1u, 1.0, 1.0, &pk_mdb, NULL) == 0);
+            CHECK(pk_mdb <= 1.0);
+            CHECK(xring_csdsp_biquad_cascade_max_mag_sq(qbqs, 2u, m_edge * m_edge, 1.0,
+                                                        &peak_sq, &peak_omega) == -ERANGE);
+
+            /* Exact 0.0 dB configs (0-band, FLAT, ALLPASS) pass strict <= 1.0; tiny Q2.21 overshoot rejected. */
+            xring_csdsp_cs35l43_cfg_init_safe(&c_zero);
+            c_zero.master_gain_mdb = 0;
+            c_zero.band_count = 0u;
+            CHECK(xring_csdsp_cs35l43_build_wmdr(&c_zero, &w_zero, &l_zero, err, sizeof(err)) == 0);
+            CHECK(xring_csdsp_parse_wmdr(w_zero, l_zero, XRING_CSDSP_TARGET_CS35L43,
+                                         XRING_CSDSP_VAL_DEFAULT_VALIDATE | XRING_CSDSP_VAL_REQUIRE_OPEN_META,
+                                         NULL, err, sizeof(err)) == 0);
+            free(w_zero); w_zero = NULL; l_zero = 0u;
+
+            c_zero.band_count = 1u;
+            c_zero.bands[0] = (xring_cs35l43_band_cfg_t){XRING_BIQUAD_FLAT, 0.0, 0.0, 0.0};
+            CHECK(xring_csdsp_cs35l43_build_wmdr(&c_zero, &w_zero, &l_zero, err, sizeof(err)) == 0);
+            CHECK(xring_csdsp_parse_wmdr(w_zero, l_zero, XRING_CSDSP_TARGET_CS35L43,
+                                         XRING_CSDSP_VAL_DEFAULT_VALIDATE | XRING_CSDSP_VAL_REQUIRE_OPEN_META,
+                                         NULL, err, sizeof(err)) == 0);
+            free(w_zero); w_zero = NULL; l_zero = 0u;
+
+            c_zero.bands[0] = (xring_cs35l43_band_cfg_t){XRING_BIQUAD_ALLPASS, 1000.0, 0.707, 0.0};
+            CHECK(xring_csdsp_cs35l43_build_wmdr(&c_zero, &w_zero, &l_zero, err, sizeof(err)) == 0);
+            CHECK(xring_csdsp_parse_wmdr(w_zero, l_zero, XRING_CSDSP_TARGET_CS35L43,
+                                         XRING_CSDSP_VAL_DEFAULT_VALIDATE | XRING_CSDSP_VAL_REQUIRE_OPEN_META,
+                                         NULL, err, sizeof(err)) == 0);
+            free(w_zero); w_zero = NULL; l_zero = 0u;
+
+            /* Quantized LP 1kHz Q=0.707 at 0 dB has +0.000264 dB Q2.21 overshoot -> strictly rejected. */
+            c_zero.bands[0] = (xring_cs35l43_band_cfg_t){XRING_BIQUAD_LOWPASS, 1000.0, 0.707, 0.0};
+            CHECK(xring_csdsp_cs35l43_validate_cfg(&c_zero, err, sizeof(err)) == -ERANGE);
+
+            /* Codex millidecibel boundary: -51.489 dB (+0.003545 dB peak) MUST reject on gen & readback. */
+            CHECK(xring_csdsp_biquad_cascade_max_mag_sq(qbqs, 2u, m_rej * m_rej, 1.0,
+                                                        &pk_mdb, &om_mdb) == -ERANGE);
+            CHECK(pk_mdb > 1.0);
+            CHECK(xring_csdsp_cs35l43_parse_config(mdb_rej_kv, strlen(mdb_rej_kv),
+                                                   &cc, err, sizeof(err)) == -ERANGE);
+            CHECK(xring_csdsp_cs35l43_parse_config(mdb_rej_json, strlen(mdb_rej_json),
+                                                   &cc, err, sizeof(err)) == -ERANGE);
+            cc.master_gain_mdb = -51489;
+            CHECK(xring_csdsp_cs35l43_validate_cfg(&cc, err, sizeof(err)) == -ERANGE);
+            CHECK(xring_csdsp_cs35l43_build_wmdr(&cc, &w_bad, &l_bad, err, sizeof(err)) == -ERANGE);
+            CHECK(w_bad == NULL && l_bad == 0u);
+
+            /* Tighter 1-millidecibel boundary: -51.492 dB (+0.000545 dB peak) MUST also reject (-ERANGE). */
+            CHECK(xring_csdsp_biquad_cascade_max_mag_sq(qbqs, 2u, m_rej_tight * m_rej_tight, 1.0,
+                                                        &pk_mdb, &om_mdb) == -ERANGE);
+            CHECK(pk_mdb > 1.0);
+            CHECK(xring_csdsp_cs35l43_parse_config(mdb_rej_tight_kv, strlen(mdb_rej_tight_kv),
+                                                   &cc, err, sizeof(err)) == -ERANGE);
+            CHECK(xring_csdsp_cs35l43_parse_config(mdb_rej_tight_json, strlen(mdb_rej_tight_json),
+                                                   &cc, err, sizeof(err)) == -ERANGE);
+            cc.master_gain_mdb = -51492;
+            CHECK(xring_csdsp_cs35l43_validate_cfg(&cc, err, sizeof(err)) == -ERANGE);
+            CHECK(xring_csdsp_cs35l43_build_wmdr(&cc, &w_bad, &l_bad, err, sizeof(err)) == -ERANGE);
+            CHECK(w_bad == NULL && l_bad == 0u);
+
+            /* Codex millidecibel boundary: -51.493 dB (-0.000455 dB peak) MUST pass on gen & readback. */
+            CHECK(xring_csdsp_biquad_cascade_max_mag_sq(qbqs, 2u, m_ok * m_ok, 1.0,
+                                                        &pk_mdb, &om_mdb) == 0);
+            db_mdb = 10.0 * log10(pk_mdb);
+            CHECK(pk_mdb <= 1.0 && db_mdb > -0.001 && db_mdb < 0.0);
+            CHECK(xring_csdsp_cs35l43_parse_config(mdb_ok_kv, strlen(mdb_ok_kv),
+                                                   &cc, err, sizeof(err)) == 0);
+            CHECK(xring_csdsp_cs35l43_parse_config(mdb_ok_json, strlen(mdb_ok_json),
+                                                   &cc, err, sizeof(err)) == 0);
+            CHECK(xring_csdsp_cs35l43_validate_cfg(&cc, err, sizeof(err)) == 0);
+            CHECK(xring_csdsp_cs35l43_build_wmdr(&cc, &w_mdb, &l_mdb, err, sizeof(err)) == 0);
+            CHECK(xring_csdsp_parse_wmdr(w_mdb, l_mdb, XRING_CSDSP_TARGET_CS35L43,
+                                         XRING_CSDSP_VAL_DEFAULT_VALIDATE | XRING_CSDSP_VAL_REQUIRE_OPEN_META,
+                                         NULL, err, sizeof(err)) == 0);
+
+            /* Forged valid-CRC WMDR readback raising master_gain_mdb from -51493 to -51489 or -51492 -> -ERANGE. */
+            {
+                const int32_t forged_gains[2] = {-51489, -51492};
+                size_t fg;
+                for (fg = 0u; fg < 2u; ++fg) {
+                    uint8_t *atk_mdb = (uint8_t *)malloc(l_mdb);
+                    bool found_mdb = false;
+                    size_t p_mdb = 0u;
+                    CHECK(atk_mdb != NULL);
+                    memcpy(atk_mdb, w_mdb, l_mdb);
+                    for (p_mdb = 0u; p_mdb + 64u + 2u * 40u <= l_mdb; ++p_mdb) {
+                        if (memcmp(atk_mdb + p_mdb, "X35T", 4u) == 0) {
+                            size_t plen = 64u + 2u * 40u;
+                            int32_t m_b = forged_gains[fg];
+                            uint32_t u_b = 0u, pcrc;
+                            memcpy(&u_b, &m_b, sizeof(u_b));
+                            wr_le32(atk_mdb + p_mdb + 16u, u_b);
+                            pcrc = xring_csdsp_crc32_update(0u, atk_mdb + p_mdb, 60u);
+                            pcrc = xring_csdsp_crc32_update(pcrc, atk_mdb + p_mdb + 64u, plen - 64u);
+                            wr_le32(atk_mdb + p_mdb + 60u, pcrc);
+                            found_mdb = true;
+                            break;
+                        }
+                    }
+                    CHECK(found_mdb);
+                    patch_open_meta_crc(atk_mdb, l_mdb);
+                    CHECK(xring_csdsp_cs35l43_validate_open_payload(
+                              atk_mdb + p_mdb, 64u + 2u * 40u, NULL, NULL, NULL, NULL,
+                              err, sizeof(err)) == -ERANGE);
+                    CHECK(xring_csdsp_parse_wmdr(
+                              atk_mdb, l_mdb, XRING_CSDSP_TARGET_CS35L43,
+                              XRING_CSDSP_VAL_DEFAULT_VALIDATE | XRING_CSDSP_VAL_REQUIRE_OPEN_META,
+                              NULL, err, sizeof(err)) == -ERANGE);
+                    free(atk_mdb);
+                }
+            }
+            free(w_mdb);
+        }
+    }
+
     free(b1);
     free(b2);
 }
@@ -1834,6 +2130,321 @@ static int count_open_fds(void)
     return cnt;
 }
 
+static void test_write_file_safe_protection(const char *tmp_root)
+{
+    char dir[512], sub[576], in_p[640], in_alias[640], in_hl[640];
+    char out_p[640], wmfw_p[640], wmfw_upper[640], base_isp[640], renamed_wmfw[640], renamed_elf[640];
+    const uint8_t orig_in[] = "sample_rate_hz=48000\n";
+    const uint8_t pay_a[] = "OUT_PAYLOAD_A";
+    const uint8_t pay_b[] = "OUT_PAYLOAD_B";
+    const uint8_t wmfw_hdr[] = {'W', 'M', 'F', 'W', 0, 0, 0, 0};
+    const uint8_t elf_hdr[] = {0x7fu, 'E', 'L', 'F', 2, 1, 1, 0};
+    const char *prot[1];
+    xring_csdsp_write_opts_t opts;
+    uint8_t *rd = NULL;
+    size_t rlen = 0u;
+
+    CHECK(snprintf(dir, sizeof(dir), "%s/safe_io", tmp_root) < (int)sizeof(dir));
+    CHECK(snprintf(sub, sizeof(sub), "%s/sub", dir) < (int)sizeof(sub));
+    (void)mkdir(tmp_root, 0755);
+    (void)mkdir(dir, 0755);
+    (void)mkdir(sub, 0755);
+
+    CHECK(snprintf(in_p, sizeof(in_p), "%s/input.conf", dir) < (int)sizeof(in_p));
+    CHECK(snprintf(in_alias, sizeof(in_alias), "%s/sub/../input.conf", dir) < (int)sizeof(in_alias));
+    CHECK(snprintf(in_hl, sizeof(in_hl), "%s/input_hardlink.conf", dir) < (int)sizeof(in_hl));
+    CHECK(snprintf(out_p, sizeof(out_p), "%s/output.bin", dir) < (int)sizeof(out_p));
+    CHECK(snprintf(wmfw_p, sizeof(wmfw_p), "%s/stock.wmfw", dir) < (int)sizeof(wmfw_p));
+    CHECK(snprintf(wmfw_upper, sizeof(wmfw_upper), "%s/STOCK.WMFW", dir) < (int)sizeof(wmfw_upper));
+    CHECK(snprintf(base_isp, sizeof(base_isp), "%s/isp_firmware", dir) < (int)sizeof(base_isp));
+    CHECK(snprintf(renamed_wmfw, sizeof(renamed_wmfw), "%s/renamed_base.bin", dir) < (int)sizeof(renamed_wmfw));
+    CHECK(snprintf(renamed_elf, sizeof(renamed_elf), "%s/renamed_elf.bin", dir) < (int)sizeof(renamed_elf));
+
+    (void)unlink(in_p); (void)unlink(in_hl); (void)unlink(out_p);
+    (void)unlink(wmfw_p); (void)unlink(wmfw_upper); (void)unlink(base_isp);
+    (void)unlink(renamed_wmfw); (void)unlink(renamed_elf);
+
+    CHECK(xring_csdsp_write_file_atomic(in_p, orig_in, sizeof(orig_in) - 1u) == 0);
+    CHECK(link(in_p, in_hl) == 0);
+
+    /* Invalid options rejected */
+    memset(&opts, 0, sizeof(opts));
+    opts.flags = (1u << 30);
+    CHECK(xring_csdsp_write_file_safe(out_p, pay_a, sizeof(pay_a), &opts) == -EINVAL);
+    memset(&opts, 0, sizeof(opts));
+    opts.protected_input_count = 1u;
+    CHECK(xring_csdsp_write_file_safe(out_p, pay_a, sizeof(pay_a), &opts) == -EINVAL);
+
+    /* 1. Brand-new ordinary output succeeds with NULL opts; second write without FORCE returns -EEXIST */
+    CHECK(xring_csdsp_write_file_safe(out_p, pay_a, sizeof(pay_a), NULL) == 0);
+    CHECK(xring_csdsp_write_file_safe(out_p, pay_b, sizeof(pay_b), NULL) == -EEXIST);
+    CHECK(xring_csdsp_read_file_bounded(out_p, 128u, &rd, &rlen) == 0);
+    CHECK(rlen == sizeof(pay_a) && memcmp(rd, pay_a, sizeof(pay_a)) == 0);
+    free(rd); rd = NULL;
+
+    /* 2. With FORCE, non-protected ordinary output may be overwritten */
+    memset(&opts, 0, sizeof(opts));
+    opts.flags = XRING_CSDSP_WRITE_FLAG_FORCE;
+    CHECK(xring_csdsp_write_file_safe(out_p, pay_b, sizeof(pay_b), &opts) == 0);
+    CHECK(xring_csdsp_read_file_bounded(out_p, 128u, &rd, &rlen) == 0);
+    CHECK(rlen == sizeof(pay_b) && memcmp(rd, pay_b, sizeof(pay_b)) == 0);
+    free(rd); rd = NULL;
+
+    /* 3. Protected input collision rejected with -EPERM even with FORCE (exact, alias, hardlink) */
+    prot[0] = in_p;
+    opts.protected_inputs = prot;
+    opts.protected_input_count = 1u;
+    CHECK(xring_csdsp_write_file_safe(in_p, pay_b, sizeof(pay_b), &opts) == -EPERM);
+    CHECK(xring_csdsp_write_file_safe(in_alias, pay_b, sizeof(pay_b), &opts) == -EPERM);
+    CHECK(xring_csdsp_write_file_safe(in_hl, pay_b, sizeof(pay_b), &opts) == -EPERM);
+    CHECK(xring_csdsp_read_file_bounded(in_p, 128u, &rd, &rlen) == 0);
+    CHECK(rlen == sizeof(orig_in) - 1u && memcmp(rd, orig_in, rlen) == 0);
+    free(rd); rd = NULL;
+
+    /* 4. Base firmware names (.wmfw without ALLOW_NEW_WMFW, isp_firmware) rejected with -EPERM even with FORCE */
+    memset(&opts, 0, sizeof(opts));
+    opts.flags = XRING_CSDSP_WRITE_FLAG_FORCE;
+    CHECK(xring_csdsp_write_file_safe(wmfw_p, pay_a, sizeof(pay_a), &opts) == -EPERM);
+    CHECK(xring_csdsp_write_file_safe(wmfw_upper, pay_a, sizeof(pay_a), &opts) == -EPERM);
+    CHECK(xring_csdsp_write_file_safe(base_isp, pay_a, sizeof(pay_a), &opts) == -EPERM);
+
+    /* 5. ALLOW_NEW_WMFW permits creating a brand-new .wmfw, but NEVER overwriting an existing .wmfw */
+    memset(&opts, 0, sizeof(opts));
+    opts.flags = XRING_CSDSP_WRITE_FLAG_ALLOW_NEW_WMFW;
+    CHECK(xring_csdsp_write_file_safe(wmfw_p, wmfw_hdr, sizeof(wmfw_hdr), &opts) == 0);
+    CHECK(xring_csdsp_write_file_safe(wmfw_p, pay_b, sizeof(pay_b), &opts) == -EPERM);
+    opts.flags = XRING_CSDSP_WRITE_FLAG_ALLOW_NEW_WMFW | XRING_CSDSP_WRITE_FLAG_FORCE;
+    CHECK(xring_csdsp_write_file_safe(wmfw_p, pay_b, sizeof(pay_b), &opts) == -EPERM);
+    CHECK(xring_csdsp_read_file_bounded(wmfw_p, 128u, &rd, &rlen) == 0);
+    CHECK(rlen == sizeof(wmfw_hdr) && memcmp(rd, wmfw_hdr, sizeof(wmfw_hdr)) == 0);
+    free(rd); rd = NULL;
+
+    /* 6. Renamed existing files with WMFW or ELF magic rejected with -EPERM even with FORCE */
+    CHECK(xring_csdsp_write_file_atomic(renamed_wmfw, wmfw_hdr, sizeof(wmfw_hdr)) == 0);
+    CHECK(xring_csdsp_write_file_atomic(renamed_elf, elf_hdr, sizeof(elf_hdr)) == 0);
+    memset(&opts, 0, sizeof(opts));
+    opts.flags = XRING_CSDSP_WRITE_FLAG_FORCE;
+    CHECK(xring_csdsp_write_file_safe(renamed_wmfw, pay_b, sizeof(pay_b), &opts) == -EPERM);
+    CHECK(xring_csdsp_write_file_safe(renamed_elf, pay_b, sizeof(pay_b), &opts) == -EPERM);
+    CHECK(xring_csdsp_read_file_bounded(renamed_wmfw, 128u, &rd, &rlen) == 0);
+    CHECK(rlen == sizeof(wmfw_hdr) && memcmp(rd, wmfw_hdr, sizeof(wmfw_hdr)) == 0);
+    free(rd); rd = NULL;
+
+    (void)unlink(in_p); (void)unlink(in_hl); (void)unlink(out_p);
+    (void)unlink(wmfw_p); (void)unlink(wmfw_upper); (void)unlink(base_isp);
+    (void)unlink(renamed_wmfw); (void)unlink(renamed_elf);
+    (void)rmdir(sub); (void)rmdir(dir);
+}
+
+static void test_p1_07_08_config_and_wmdr_crosscheck(void)
+{
+    xring_cs35l43_cfg_t c35;
+    xring_cs40l26_cfg_t c40;
+    char err[256];
+    size_t i;
+
+    /* P1-07: CS35L43 empty configs ({}, whitespace/comments, empty bands, empty [band], partial band) rejected. */
+    {
+        const char *empty_cs35[] = {
+            "{}",
+            "  { \n\t }  ",
+            "{\"bands\": []}",
+            "{\"profile_name\": \"x\", \"bands\": [{}]}",
+            "{\"profile_name\": \"x\", \"bands\": [{\"freq_hz\": 500.0}]}",
+            "{\"profile_name\": \"x\", \"bands\": [{\"type\": \"peaking\"}]}",
+            "   \n\t\r\n   ",
+            "# comment only\n# another comment\n   \n",
+            "[band]\n",
+            "profile_name = x\n[band]\n",
+            "profile_name = x\n[band]\n[band]\ntype = flat\ngain_db = 0.0\n",
+            "profile_name = x\n[band]\nfreq_hz = 500.0\n",
+            "profile_name = x\n[band]\ntype = lowpass\n",
+        };
+        for (i = 0u; i < sizeof(empty_cs35) / sizeof(empty_cs35[0]); ++i) {
+            err[0] = '\0';
+            CHECK(xring_csdsp_cs35l43_parse_config(empty_cs35[i], strlen(empty_cs35[i]),
+                                                   &c35, err, sizeof(err)) == -EINVAL);
+            CHECK(err[0] != '\0');
+        }
+    }
+
+    /* P1-07: CS40L26 empty configs ({}, whitespace/comments, empty [wave], partial [wave]) rejected. */
+    {
+        const char *empty_cs40[] = {
+            "{}",
+            "  { \n\t } ",
+            "{\"waves\": []}",
+            "{\"waves\": [{}]}",
+            "{\"waves\": [{\"id\": 0}]}",
+            "{\"waves\": [{\"kind\": \"click\"}]}",
+            "{\"waves\": [{\"kind\": \"click\", \"amplitude_pct\": 40}]}",
+            "   \n\t\r\n  ",
+            "# comment only\n   \n",
+            "[wave]\n",
+            "[wave]\n# empty wave section\n",
+            "profile_name = x\n[wave]\n",
+            "[wave]\nid = 0\n",
+            "[wave]\nkind = click\n",
+            "[wave]\nkind = click\namplitude_pct = 40\nduty_cycle_pct = 40\nduration_ms = 10\n[wave]\n",
+        };
+        for (i = 0u; i < sizeof(empty_cs40) / sizeof(empty_cs40[0]); ++i) {
+            err[0] = '\0';
+            CHECK(xring_csdsp_cs40l26_parse_config(empty_cs40[i], strlen(empty_cs40[i]),
+                                                   &c40, err, sizeof(err)) == -EINVAL);
+            CHECK(err[0] != '\0');
+        }
+    }
+
+    /* P1-08: X35T outer WMDR block alg_ver/sr cross-check against file fw_ver & inner X35T sample_rate_hz. */
+    {
+        uint8_t *w35 = NULL;
+        size_t l35 = 0u;
+        size_t xm_hdr = 0u, abs_hdr = 0u, pos = 16u;
+
+        xring_csdsp_cs35l43_cfg_init_safe(&c35);
+        c35.fw_ver = 0x071602u;
+        c35.sample_rate_hz = 48000u;
+        c35.emit_vbst_reg = true;
+        CHECK(xring_csdsp_cs35l43_build_wmdr(&c35, &w35, &l35, err, sizeof(err)) == 0);
+        while (pos + 20u <= l35) {
+            uint16_t bt = (uint16_t)(w35[pos + 2u] | ((uint16_t)w35[pos + 3u] << 8));
+            uint32_t bl = rd_le32(w35 + pos + 16u);
+            if (bt == XRING_WMFW_ADSP2_XM)
+                xm_hdr = pos;
+            else if (bt == XRING_WMDR_TYPE_ABSOLUTE)
+                abs_hdr = pos;
+            pos += 20u + (((size_t)bl + 3u) & ~(size_t)3u);
+        }
+        CHECK(xm_hdr != 0u && abs_hdr != 0u);
+
+        /* 1. Tamper X35T block alg_ver (re-signed CRC) -> -EBADMSG */
+        {
+            uint8_t *atk = (uint8_t *)malloc(l35);
+            CHECK(atk != NULL);
+            memcpy(atk, w35, l35);
+            wr_le32(atk + xm_hdr + 8u, 0x07160300u);
+            patch_open_meta_crc(atk, l35);
+            CHECK(xring_csdsp_parse_wmdr(atk, l35, XRING_CSDSP_TARGET_CS35L43,
+                                         XRING_CSDSP_VAL_DEFAULT_VALIDATE, NULL, err, sizeof(err)) == -EBADMSG);
+            CHECK(xring_csdsp_parse_wmdr(atk, l35, XRING_CSDSP_TARGET_CS35L43,
+                                         XRING_CSDSP_VAL_DEFAULT_INSPECT, NULL, err, sizeof(err)) == -EBADMSG);
+            /* Non-zero low byte in block ver field */
+            wr_le32(atk + xm_hdr + 8u, 0x07160201u);
+            patch_open_meta_crc(atk, l35);
+            CHECK(xring_csdsp_parse_wmdr(atk, l35, XRING_CSDSP_TARGET_CS35L43,
+                                         XRING_CSDSP_VAL_DEFAULT_VALIDATE, NULL, err, sizeof(err)) == -EBADMSG);
+            free(atk);
+        }
+
+        /* 2. Tamper X35T block outer sr (96000 or 0 vs inner 48000, re-signed CRC) -> -EBADMSG */
+        {
+            uint8_t *atk = (uint8_t *)malloc(l35);
+            CHECK(atk != NULL);
+            memcpy(atk, w35, l35);
+            wr_le32(atk + xm_hdr + 12u, 96000u);
+            patch_open_meta_crc(atk, l35);
+            CHECK(xring_csdsp_parse_wmdr(atk, l35, XRING_CSDSP_TARGET_CS35L43,
+                                         XRING_CSDSP_VAL_DEFAULT_VALIDATE, NULL, err, sizeof(err)) == -EBADMSG);
+            wr_le32(atk + xm_hdr + 12u, 0u);
+            patch_open_meta_crc(atk, l35);
+            CHECK(xring_csdsp_parse_wmdr(atk, l35, XRING_CSDSP_TARGET_CS35L43,
+                                         XRING_CSDSP_VAL_DEFAULT_VALIDATE, NULL, err, sizeof(err)) == -EBADMSG);
+            free(atk);
+        }
+
+        /* 3. Tamper companion ABSOLUTE VBST block outer ver or sr (re-signed CRC) -> -EBADMSG */
+        {
+            uint8_t *atk = (uint8_t *)malloc(l35);
+            CHECK(atk != NULL);
+            memcpy(atk, w35, l35);
+            wr_le32(atk + abs_hdr + 8u, 0x07160900u);
+            patch_open_meta_crc(atk, l35);
+            CHECK(xring_csdsp_parse_wmdr(atk, l35, XRING_CSDSP_TARGET_CS35L43,
+                                         XRING_CSDSP_VAL_DEFAULT_VALIDATE, NULL, err, sizeof(err)) == -EBADMSG);
+            memcpy(atk, w35, l35);
+            wr_le32(atk + abs_hdr + 12u, 96000u);
+            patch_open_meta_crc(atk, l35);
+            CHECK(xring_csdsp_parse_wmdr(atk, l35, XRING_CSDSP_TARGET_CS35L43,
+                                         XRING_CSDSP_VAL_DEFAULT_VALIDATE, NULL, err, sizeof(err)) == -EBADMSG);
+            free(atk);
+        }
+        free(w35);
+    }
+
+    /* P1-08: X40W outer WMDR block alg_ver/sr cross-check against file fw_ver & inner X40W sample_rate_hz. */
+    {
+        uint8_t *w40 = NULL;
+        size_t l40 = 0u;
+        size_t xm_hdr = 0u, abs_hdr = 0u, pos = 16u;
+
+        xring_csdsp_cs40l26_cfg_init_safe(&c40);
+        c40.fw_ver = 0x07024Eu;
+        c40.sample_rate_hz = 8000u;
+        c40.emit_vbst_reg = true;
+        c40.wave_count = 1u;
+        c40.waves[0] = (xring_cs40l26_wave_cfg_t){0u, XRING_WAVE_CLICK, 40u, 40u, 10u, 0u, 2u, 130.0};
+        CHECK(xring_csdsp_cs40l26_build_wmdr(&c40, &w40, &l40, err, sizeof(err)) == 0);
+        while (pos + 20u <= l40) {
+            uint16_t bt = (uint16_t)(w40[pos + 2u] | ((uint16_t)w40[pos + 3u] << 8));
+            uint32_t bl = rd_le32(w40 + pos + 16u);
+            if (bt == XRING_WMFW_ADSP2_XM)
+                xm_hdr = pos;
+            else if (bt == XRING_WMDR_TYPE_ABSOLUTE)
+                abs_hdr = pos;
+            pos += 20u + (((size_t)bl + 3u) & ~(size_t)3u);
+        }
+        CHECK(xm_hdr != 0u && abs_hdr != 0u);
+
+        {
+            uint8_t *atk = (uint8_t *)malloc(l40);
+            CHECK(atk != NULL);
+            memcpy(atk, w40, l40);
+            wr_le32(atk + xm_hdr + 8u, 0x07024F00u);
+            patch_open_meta_crc(atk, l40);
+            CHECK(xring_csdsp_parse_wmdr(atk, l40, XRING_CSDSP_TARGET_CS40L26,
+                                         XRING_CSDSP_VAL_DEFAULT_VALIDATE, NULL, err, sizeof(err)) == -EBADMSG);
+            memcpy(atk, w40, l40);
+            wr_le32(atk + xm_hdr + 8u, 0x07024E02u);
+            patch_open_meta_crc(atk, l40);
+            CHECK(xring_csdsp_parse_wmdr(atk, l40, XRING_CSDSP_TARGET_CS40L26,
+                                         XRING_CSDSP_VAL_DEFAULT_VALIDATE, NULL, err, sizeof(err)) == -EBADMSG);
+            memcpy(atk, w40, l40);
+            wr_le32(atk + xm_hdr + 12u, 16000u);
+            patch_open_meta_crc(atk, l40);
+            CHECK(xring_csdsp_parse_wmdr(atk, l40, XRING_CSDSP_TARGET_CS40L26,
+                                         XRING_CSDSP_VAL_DEFAULT_VALIDATE, NULL, err, sizeof(err)) == -EBADMSG);
+            memcpy(atk, w40, l40);
+            wr_le32(atk + abs_hdr + 12u, 16000u);
+            patch_open_meta_crc(atk, l40);
+            CHECK(xring_csdsp_parse_wmdr(atk, l40, XRING_CSDSP_TARGET_CS40L26,
+                                         XRING_CSDSP_VAL_DEFAULT_VALIDATE, NULL, err, sizeof(err)) == -EBADMSG);
+            free(atk);
+        }
+        free(w40);
+    }
+
+    /* P1-08 compatibility: generic non-X35T/X40W (stock-style) WMDR with different alg_ver/sr bitmask still passes. */
+    {
+        uint8_t stock_like[16u + 20u + 8u];
+        xring_csdsp_summary_t sum;
+        memset(stock_like, 0, sizeof(stock_like));
+        memcpy(stock_like, "WMDR", 4u);
+        wr_le32(stock_like + 4u, 16u);
+        wr_le32(stock_like + 8u, 0x01071602u);
+        wr_le32(stock_like + 12u, 0x04030000u);
+        wr_le16(stock_like + 16u, 0x0004u);
+        wr_le16(stock_like + 18u, XRING_WMFW_ADSP2_XM);
+        wr_le32(stock_like + 20u, 0x0005F203u);
+        wr_le32(stock_like + 24u, 0x00010200u); /* different alg_ver from file fw_ver */
+        wr_le32(stock_like + 28u, 0x00000010u); /* Cirrus sample-rate bitmask */
+        wr_le32(stock_like + 32u, 8u);
+        memcpy(stock_like + 36u, "RAWDATA!", 8u);
+        CHECK(xring_csdsp_parse_wmdr(stock_like, sizeof(stock_like), XRING_CSDSP_TARGET_AUTO,
+                                     XRING_CSDSP_VAL_DEFAULT_VALIDATE, &sum, err, sizeof(err)) == 0);
+        CHECK(!sum.has_open_tuning && !sum.has_open_wavetable);
+    }
+}
+
 int main(int argc, char **argv)
 {
     const char *tmp_root = (argc >= 2 && argv[1][0] != '\0') ? argv[1] : ".build_tmp_ut";
@@ -1846,7 +2457,9 @@ int main(int argc, char **argv)
     test_cs35l43_safety_and_roundtrip();
     test_cs40l26_safety_and_waves();
     test_wmdr_adversarial();
+    test_p1_07_08_config_and_wmdr_crosscheck();
     test_io_security(tmp_root);
+    test_write_file_safe_protection(tmp_root);
     test_fifo_toctou_pinned(tmp_root);
     test_tsan_concurrency(tmp_root);
     (void)rmdir(tmp_root);

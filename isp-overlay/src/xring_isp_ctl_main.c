@@ -218,12 +218,12 @@ static void print_usage(void)
         "                   [--in-format auto|conf|json]\n"
         "                   [--attach-cube <lut.cube> | --attach-tile8x8 <raw> |\n"
         "                    --attach-cube64 <raw>]\n"
-        "                   [--lut-layout tile8x8|cube] [--lut-strength <0..1>] [--json]\n"
+        "                   [--lut-layout tile8x8|cube] [--lut-strength <0..1>] [--force] [--json]\n"
         "  preset-validate  --in <file> [--format auto|xiso|conf|json] [--json]\n"
         "  preset-inspect   --in <file> [--format auto|xiso|conf|json] [--json]\n"
         "  export-colorcube --in <file> --out <786432B.raw>\n"
         "                   [--format auto|xiso|conf|json] [--layout cube|tile8x8]\n"
-        "                   [--bake-params | --raw-lut] [--json]\n"
+        "                   [--bake-params | --raw-lut] [--force] [--json]\n"
         "  fw-locate        [--sysroot <dir>] [--json]\n"
         "  r82-audit        (--in <fw.elf|raw> | --auto [--sysroot <dir>])\n"
         "                   [--require-rsc] [--allow-raw-bin]\n"
@@ -242,6 +242,7 @@ static int cmd_preset_build(int argc, char **argv)
     const char *in_path = NULL, *out_path = NULL, *fmt_s = NULL;
     const char *attach_cube = NULL, *attach_tile = NULL, *attach_c64 = NULL;
     const char *layout_s = NULL, *strength_s = NULL;
+    bool force_overwrite = false;
     bool json = false;
     in_fmt_t in_fmt = IN_FMT_AUTO;
     xring_isp_lut_layout_t target_layout = XRING_ISP_LUT_LAYOUT_TILE_8X8_64;
@@ -251,6 +252,9 @@ static int cmd_preset_build(int argc, char **argv)
     xring_isp_preset_t preset;
     xring_isp_preset_info_t info;
     xring_isp_diag_t diag;
+    xring_isp_write_opts_t wopts;
+    const char *prot_inputs[4];
+    size_t prot_cnt = 0u;
     uint8_t *xiso_buf = NULL;
     size_t xiso_len = 0u;
     char sha_hex[XRING_ISP_SHA256_HEX_LEN + 1u];
@@ -277,6 +281,9 @@ static int cmd_preset_build(int argc, char **argv)
             if (arg_need_val(argc, argv, &i, a, &layout_s) != 0) return 2;
         } else if (strcmp(a, "--lut-strength") == 0) {
             if (arg_need_val(argc, argv, &i, a, &strength_s) != 0) return 2;
+        } else if (strcmp(a, "--force") == 0) {
+            if (force_overwrite) { fprintf(stderr, "error: duplicate option '--force'\n"); return 2; }
+            force_overwrite = true;
         } else if (strcmp(a, "--json") == 0) {
             if (json) { fprintf(stderr, "error: duplicate option '--json'\n"); return 2; }
             json = true;
@@ -406,13 +413,22 @@ static int cmd_preset_build(int argc, char **argv)
         return 1;
     }
 
-    rc = xring_isp_write_file_atomic(out_path, xiso_buf, xiso_len);
+    prot_inputs[prot_cnt++] = in_path;
+    if (attach_cube) prot_inputs[prot_cnt++] = attach_cube;
+    if (attach_tile) prot_inputs[prot_cnt++] = attach_tile;
+    if (attach_c64)  prot_inputs[prot_cnt++] = attach_c64;
+    memset(&wopts, 0, sizeof(wopts));
+    wopts.flags = force_overwrite ? XRING_ISP_WRITE_FLAG_FORCE : 0u;
+    wopts.protected_inputs = prot_inputs;
+    wopts.protected_input_count = prot_cnt;
+
+    rc = xring_isp_write_file_safe(out_path, xiso_buf, xiso_len, &wopts);
     free(xiso_buf);
     if (rc != 0) {
         if (json)
-            print_json_err("preset-build", rc, 0u, "atomic write failed");
+            print_json_err("preset-build", rc, 0u, "protected atomic write failed");
         else
-            fprintf(stderr, "error: atomic write failed (%s)\n", xring_isp_strerror(rc));
+            fprintf(stderr, "error: protected atomic write failed (%s)\n", xring_isp_strerror(rc));
         xring_isp_preset_free(&preset);
         return 1;
     }
@@ -582,11 +598,13 @@ static int cmd_preset_check(int argc, char **argv, bool detailed)
 static int cmd_export_colorcube(int argc, char **argv)
 {
     const char *in_path = NULL, *out_path = NULL, *fmt_s = NULL, *layout_s = NULL;
-    bool set_bake = false, set_raw = false, json = false;
+    bool set_bake = false, set_raw = false, force_overwrite = false, json = false;
     in_fmt_t req_fmt = IN_FMT_AUTO;
     xring_isp_lut_layout_t out_layout = XRING_ISP_LUT_LAYOUT_CUBE_PACKED;
     xring_isp_preset_t preset;
     xring_isp_diag_t diag;
+    xring_isp_write_opts_t wopts;
+    const char *prot_inputs[1];
     uint8_t *cube = NULL;
     uint8_t sha[XRING_ISP_SHA256_BYTES];
     char sha_hex[XRING_ISP_SHA256_HEX_LEN + 1u];
@@ -613,6 +631,9 @@ static int cmd_export_colorcube(int argc, char **argv)
         } else if (strcmp(a, "--raw-lut") == 0) {
             if (set_raw) { fprintf(stderr, "error: duplicate '--raw-lut'\n"); return 2; }
             set_raw = true;
+        } else if (strcmp(a, "--force") == 0) {
+            if (force_overwrite) { fprintf(stderr, "error: duplicate '--force'\n"); return 2; }
+            force_overwrite = true;
         } else if (strcmp(a, "--json") == 0) {
             if (json) { fprintf(stderr, "error: duplicate '--json'\n"); return 2; }
             json = true;
@@ -673,13 +694,18 @@ static int cmd_export_colorcube(int argc, char **argv)
         return 1;
     }
     crc = xring_isp_crc32(cube, XRING_ISP_LUT_COLORCUBE_BYTES);
-    rc = xring_isp_write_file_atomic(out_path, cube, XRING_ISP_LUT_COLORCUBE_BYTES);
+    prot_inputs[0] = in_path;
+    memset(&wopts, 0, sizeof(wopts));
+    wopts.flags = force_overwrite ? XRING_ISP_WRITE_FLAG_FORCE : 0u;
+    wopts.protected_inputs = prot_inputs;
+    wopts.protected_input_count = 1u;
+    rc = xring_isp_write_file_safe(out_path, cube, XRING_ISP_LUT_COLORCUBE_BYTES, &wopts);
     free(cube);
     if (rc != 0) {
         if (json)
-            print_json_err("export-colorcube", rc, 0u, "atomic write failed");
+            print_json_err("export-colorcube", rc, 0u, "protected atomic write failed");
         else
-            fprintf(stderr, "error: atomic write failed (%s)\n", xring_isp_strerror(rc));
+            fprintf(stderr, "error: protected atomic write failed (%s)\n", xring_isp_strerror(rc));
         xring_isp_preset_free(&preset);
         return 1;
     }

@@ -86,6 +86,19 @@ XRING_CSDSP_API double xring_csdsp_biquad_mag_sq(
     const xring_biquad_f64_t *bq,
     double omega_rad);
 
+/* Rigorous interval upper-bound verification of a cascaded biquad response
+ * over the entire digital frequency band omega in [0, pi]. Returns 0 only
+ * when every subinterval is mathematically certified <= max_allowed_mag_sq
+ * (and every stage satisfies Jury stability); fails closed with -ERANGE on
+ * any peak violation, unstable pole, or subdivision budget exhaustion. */
+XRING_CSDSP_API int xring_csdsp_biquad_cascade_max_mag_sq(
+    const xring_biquad_f64_t *bqs,
+    size_t count,
+    double master_mag_sq,
+    double max_allowed_mag_sq,
+    double *out_peak_mag_sq,
+    double *out_peak_omega_rad);
+
 XRING_CSDSP_API const char *xring_csdsp_biquad_type_name(xring_biquad_type_t type);
 XRING_CSDSP_API int xring_csdsp_biquad_type_parse(const char *s, xring_biquad_type_t *out);
 

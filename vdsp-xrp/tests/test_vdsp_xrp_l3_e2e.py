@@ -23,9 +23,75 @@ import shutil
 import struct
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 sys.dont_write_bytecode = True
+
+REPO_SCRIPTS_DIR = Path(__file__).resolve().parent.parent.parent / "scripts"
+if str(REPO_SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(REPO_SCRIPTS_DIR))
+
+from publish_staging import verify_stage_artifact_manifest  # noqa: E402
+
+
+def check(cond: bool, msg: str) -> None:
+    if not cond:
+        raise AssertionError(msg)
+
+
+def load_and_verify_plugin_manifest(
+    plugin_dir: Path,
+    manifest_path: Path | None = None,
+    expected_sha256: str | None = None,
+) -> dict:
+    """Strictly verify current-round PLUGIN-MANIFEST.json and enforce target/Xtensa completeness."""
+    pdir = Path(plugin_dir).resolve()
+    mpath = Path(manifest_path).resolve() if manifest_path is not None else (pdir / "PLUGIN-MANIFEST.json")
+    manifest = verify_stage_artifact_manifest(
+        mpath,
+        pdir,
+        expected_manifest_sha256=expected_sha256,
+        allowed_unhashed={"PLUGIN-MANIFEST.json", "SHA256SUMS.plugins"},
+        label="vdsp_l3_plugin_manifest",
+    )
+
+    targets = manifest.get("cross_targets_built")
+    expected_plugins = manifest.get("expected_plugins")
+    xtensa_built = manifest.get("xtensa_built")
+    check(
+        isinstance(targets, list) and len(targets) > 0 and all(isinstance(t, str) for t in targets),
+        f"invalid cross_targets_built in PLUGIN-MANIFEST.json: {targets!r}",
+    )
+    check(
+        isinstance(expected_plugins, list)
+        and len(expected_plugins) > 0
+        and all(isinstance(n, str) for n in expected_plugins),
+        f"invalid expected_plugins in PLUGIN-MANIFEST.json: {expected_plugins!r}",
+    )
+    check(
+        isinstance(xtensa_built, bool) and xtensa_built == ("xtensa" in targets),
+        f"xtensa_built ({xtensa_built!r}) inconsistent with cross_targets_built ({targets!r})",
+    )
+
+    expected_file_keys: set[str] = set()
+    for pname in expected_plugins:
+        for tgt in targets:
+            bin_name = f"{pname}-xtensa.elf" if tgt == "xtensa" else f"{pname}-{tgt}.so"
+            pkg_name = f"{pname}-{tgt}.xvdp"
+            expected_file_keys.add(bin_name)
+            expected_file_keys.add(pkg_name)
+
+    actual_manifest_keys = set(manifest["files"].keys())
+    check(
+        actual_manifest_keys == expected_file_keys,
+        f"PLUGIN-MANIFEST.json file set mismatch: missing={sorted(expected_file_keys - actual_manifest_keys)} "
+        f"extra={sorted(actual_manifest_keys - expected_file_keys)}",
+    )
+    if not xtensa_built:
+        stale_xt = [k for k in actual_manifest_keys if "-xtensa." in k]
+        check(not stale_xt, f"stale Xtensa files present despite xtensa_built=False: {stale_xt}")
+    return manifest
 
 
 def sha256_file(path: Path) -> str:
@@ -92,11 +158,15 @@ class PluginArgs(ctypes.Structure):
     ]
 
 
-def verify_plugin_so_runtime(plugin_dir: Path, tile_path: Path) -> int:
+def verify_plugin_so_runtime(plugin_dir: Path, tile_path: Path, *, require_all: bool = True) -> int:
     checks = 0
     lut_so_path = plugin_dir / "open_lut3d_tile8x8-linux-x86_64.so"
     dn_so_path = plugin_dir / "open_denoise_3x3-linux-x86_64.so"
     smoke_so_path = plugin_dir / "open_pil_smoke-linux-x86_64.so"
+
+    if require_all:
+        for req_so in (lut_so_path, dn_so_path, smoke_so_path):
+            check(req_so.is_file() and not req_so.is_symlink(), f"missing required host plugin .so: {req_so.name}")
 
     if lut_so_path.is_file():
         lib = ctypes.CDLL(str(lut_so_path))
@@ -105,9 +175,9 @@ def verify_plugin_so_runtime(plugin_dir: Path, tile_path: Path) -> int:
         lib.xring_vdsp_plugin_exec.restype = ctypes.c_int
 
         desc = lib.xring_vdsp_plugin_get_desc().contents
-        assert desc.abi_version == 1 and desc.op_id == 0x80000001
+        check(desc.abi_version == 1 and desc.op_id == 0x80000001, 'desc.abi_version == 1 and desc.op_id == 0x80000001')
         tile = tile_path.read_bytes()
-        assert len(tile) == 512 * 512 * 3
+        check(len(tile) == 512 * 512 * 3, 'len(tile) == 512 * 512 * 3')
         w, h = 16, 16
         in_buf = bytes((i * 19) & 0xFF for i in range(w * h * 3))
         out_buf = (ctypes.c_ubyte * (w * h * 3))()
@@ -127,10 +197,10 @@ def verify_plugin_so_runtime(plugin_dir: Path, tile_path: Path) -> int:
             param0=0,
             param1=0,
         )
-        assert lib.xring_vdsp_plugin_exec(ctypes.byref(args)) == 0
+        check(lib.xring_vdsp_plugin_exec(ctypes.byref(args)) == 0, 'lib.xring_vdsp_plugin_exec(ctypes.byref(args)) == 0')
         # Reject output overlapping aux 3D LUT buffer
         args.out_buf = ctypes.addressof(aux_arr)
-        assert lib.xring_vdsp_plugin_exec(ctypes.byref(args)) != 0
+        check(lib.xring_vdsp_plugin_exec(ctypes.byref(args)) != 0, 'lib.xring_vdsp_plugin_exec(ctypes.byref(args)) != 0')
         checks += 3
 
     if dn_so_path.is_file():
@@ -140,7 +210,7 @@ def verify_plugin_so_runtime(plugin_dir: Path, tile_path: Path) -> int:
         lib.xring_vdsp_plugin_exec.restype = ctypes.c_int
 
         desc = lib.xring_vdsp_plugin_get_desc().contents
-        assert desc.abi_version == 1 and desc.op_id == 0x80000002
+        check(desc.abi_version == 1 and desc.op_id == 0x80000002, 'desc.abi_version == 1 and desc.op_id == 0x80000002')
 
         # Create a 9x9 luma plane with sharp vertical edge (left=20, right=220) + 1 noisy impulse at (2,2)=28
         w, h = 9, 9
@@ -165,18 +235,18 @@ def verify_plugin_so_runtime(plugin_dir: Path, tile_path: Path) -> int:
             param0=24,
             param1=0,
         )
-        assert lib.xring_vdsp_plugin_exec(ctypes.byref(args)) == 0
+        check(lib.xring_vdsp_plugin_exec(ctypes.byref(args)) == 0, 'lib.xring_vdsp_plugin_exec(ctypes.byref(args)) == 0')
         # Noise reduced toward 20 with proper bilateral center weight 4*(thresh+1)=100
         # (w_nbr=12*15=180 => (30*100 + 20*180 + 140)/280 = 24), sharp edge stays sharp!
-        assert out_buf[2 * w + 2] == 24
-        assert out_buf[4 * w + 3] == 20 and out_buf[4 * w + 4] == 220
+        check(out_buf[2 * w + 2] == 24, 'out_buf[2 * w + 2] == 24')
+        check(out_buf[4 * w + 3] == 20 and out_buf[4 * w + 4] == 220, 'out_buf[4 * w + 3] == 20 and out_buf[4 * w + 4] == 220')
         # Reject in-place and partial-overlap calls
         args.out_buf = args.in_buf
-        assert lib.xring_vdsp_plugin_exec(ctypes.byref(args)) != 0
+        check(lib.xring_vdsp_plugin_exec(ctypes.byref(args)) != 0, 'lib.xring_vdsp_plugin_exec(ctypes.byref(args)) != 0')
         args.out_buf = ctypes.addressof(in_arr) + 1
         args.out_bytes = w * h - 1
         args.height = h - 1
-        assert lib.xring_vdsp_plugin_exec(ctypes.byref(args)) != 0
+        check(lib.xring_vdsp_plugin_exec(ctypes.byref(args)) != 0, 'lib.xring_vdsp_plugin_exec(ctypes.byref(args)) != 0')
         checks += 5
 
     if smoke_so_path.is_file():
@@ -186,7 +256,7 @@ def verify_plugin_so_runtime(plugin_dir: Path, tile_path: Path) -> int:
         lib.xring_vdsp_plugin_exec.restype = ctypes.c_int
 
         desc = lib.xring_vdsp_plugin_get_desc().contents
-        assert desc.abi_version == 1 and desc.op_id == 0x80000003
+        check(desc.abi_version == 1 and desc.op_id == 0x80000003, 'desc.abi_version == 1 and desc.op_id == 0x80000003')
         n = 64
         in_data = bytes((i * 7 + 3) & 0xFF for i in range(n))
         in_arr = (ctypes.c_ubyte * n).from_buffer_copy(in_data)
@@ -205,15 +275,43 @@ def verify_plugin_so_runtime(plugin_dir: Path, tile_path: Path) -> int:
             param0=key,
             param1=0,
         )
-        assert lib.xring_vdsp_plugin_exec(ctypes.byref(args)) == 0
+        check(lib.xring_vdsp_plugin_exec(ctypes.byref(args)) == 0, 'lib.xring_vdsp_plugin_exec(ctypes.byref(args)) == 0')
         for i in range(n):
-            assert out_buf[i] == (in_data[i] ^ ((key + i) & 0xFF))
+            check(out_buf[i] == (in_data[i] ^ ((key + i) & 0xFF)), 'out_buf[i] == (in_data[i] ^ ((key + i) & 0xFF))')
         # Reject partial overlap
         args.out_buf = ctypes.addressof(in_arr) + 4
         args.out_bytes = n - 4
         args.width = n - 4
-        assert lib.xring_vdsp_plugin_exec(ctypes.byref(args)) != 0
-        checks += 3
+        check(lib.xring_vdsp_plugin_exec(ctypes.byref(args)) != 0, 'lib.xring_vdsp_plugin_exec(ctypes.byref(args)) != 0')
+        # P1-03: exact 65536B passes, 65537B rejected, unequal in/out length rejected, aux rejected
+        big_in = (ctypes.c_ubyte * 65537)(*[(i * 13 + 7) & 0xFF for i in range(65537)])
+        big_out = (ctypes.c_ubyte * 65537)()
+        ok_max = PluginArgs(
+            in_buf=ctypes.addressof(big_in), in_bytes=65536,
+            out_buf=ctypes.addressof(big_out), out_bytes=65536,
+            aux_buf=0, aux_bytes=0, width=65536, height=1, stride=0, param0=0x33, param1=0,
+        )
+        check(lib.xring_vdsp_plugin_exec(ctypes.byref(ok_max)) == 0, "smoke .so 65536B exact must pass")
+        check(big_out[65535] == (big_in[65535] ^ ((0x33 + 255) & 0xFF)), "smoke .so byte 65535 mismatch")
+        over_max = PluginArgs(
+            in_buf=ctypes.addressof(big_in), in_bytes=65537,
+            out_buf=ctypes.addressof(big_out), out_bytes=65537,
+            aux_buf=0, aux_bytes=0, width=65537, height=1, stride=0, param0=0x33, param1=0,
+        )
+        check(lib.xring_vdsp_plugin_exec(ctypes.byref(over_max)) != 0, "smoke .so 65537B must be rejected")
+        mismatch_len = PluginArgs(
+            in_buf=ctypes.addressof(big_in), in_bytes=128,
+            out_buf=ctypes.addressof(big_out), out_bytes=64,
+            aux_buf=0, aux_bytes=0, width=64, height=1, stride=0, param0=0x33, param1=0,
+        )
+        check(lib.xring_vdsp_plugin_exec(ctypes.byref(mismatch_len)) != 0, "smoke .so unequal lengths must fail")
+        with_aux = PluginArgs(
+            in_buf=ctypes.addressof(in_arr), in_bytes=n,
+            out_buf=ctypes.addressof(out_buf), out_bytes=n,
+            aux_buf=ctypes.addressof(in_arr), aux_bytes=n, width=n, height=1, stride=0, param0=0x33, param1=0,
+        )
+        check(lib.xring_vdsp_plugin_exec(ctypes.byref(with_aux)) != 0, "smoke .so aux buffer must be rejected")
+        checks += 7
 
     return checks
 
@@ -224,18 +322,30 @@ def main() -> int:
     ap.add_argument("--work-dir", required=True, help="NVMe scratch directory.")
     ap.add_argument("--ld-library-path", help="Optional LD_LIBRARY_PATH for dynamic .so testing.")
     ap.add_argument("--plugin-dir", help="Optional directory containing built plugin .so/.xvdp artifacts.")
+    ap.add_argument("--plugin-manifest", help="Optional explicit path to current-round PLUGIN-MANIFEST.json.")
+    ap.add_argument(
+        "--expected-plugin-manifest-sha256",
+        help="Optional expected SHA-256 digest of current-round PLUGIN-MANIFEST.json.",
+    )
+    ap.add_argument("--artifacts-dir", help="Optional current-round staging directory for production manifest check.")
+    ap.add_argument("--prod-manifest", help="Optional current-round PRODUCTION-MANIFEST.json path.")
+    ap.add_argument(
+        "--expected-prod-manifest-sha256",
+        help="Optional expected SHA-256 digest of current-round PRODUCTION-MANIFEST.json.",
+    )
     ap.add_argument("--stock-vdsp-lut3d", help="Optional read-only path to local stock vdsp_LUT3D.so.")
     ap.add_argument("--stock-npu-fw", help="Optional read-only path to local stock npu_fw.bin.")
     args = ap.parse_args()
 
     bin_path = Path(args.bin).resolve()
-    work = Path(args.work_dir).resolve()
-    wstr = str(work)
+    work_parent = Path(args.work_dir).resolve()
+    wstr = str(work_parent)
     if wstr == "/tmp" or wstr.startswith("/tmp/") or wstr == "/dev/shm" or wstr.startswith("/dev/shm/"):
         raise SystemExit("Refusing RAM-backed /tmp or /dev/shm; pass an NVMe --work-dir.")
-    if work.exists():
-        shutil.rmtree(work)
-    work.mkdir(parents=True, exist_ok=True)
+    if work_parent.exists() and not work_parent.is_dir():
+        raise SystemExit(f"--work-dir exists and is not a directory: {work_parent}")
+    work_parent.mkdir(parents=True, exist_ok=True)
+    work = Path(tempfile.mkdtemp(prefix="vdsp_l3_", dir=str(work_parent)))
     ldp = args.ld_library_path
     passed = 0
     stock_ro_checked = 0
@@ -244,7 +354,7 @@ def main() -> int:
         # 1. --version, --help, selftest
         p = run_cli(bin_path, ["--version"], ld_lib_path=ldp)
         expect_rc(p, 0, "version")
-        assert "xring-vdsp-ctl 1.0.0" in p.stdout
+        check("xring-vdsp-ctl 1.0.0" in p.stdout, '"xring-vdsp-ctl 1.0.0" in p.stdout')
 
         p = run_cli(bin_path, ["--help"], ld_lib_path=ldp)
         expect_rc(p, 0, "help")
@@ -252,7 +362,7 @@ def main() -> int:
         p = run_cli(bin_path, ["selftest", "--json"], ld_lib_path=ldp)
         expect_rc(p, 0, "selftest")
         st = json.loads(p.stdout)
-        assert st["selftest"] == "PASS" and st["lut_max_abs_err"] <= 1 and st["lut_psnr_db"] >= 55.0
+        check(st["selftest"] == "PASS" and st["lut_max_abs_err"] <= 1 and st["lut_psnr_db"] >= 55.0, 'st["selftest"] == "PASS" and st["lut_max_abs_err"] <= 1 and st["lut_psnr_db"] >= 55.0')
         passed += 3
 
         # 2. Deterministic .cube -> 8x8 tile -> XL3D bin -> .cube round-trip (R1 == R2)
@@ -264,12 +374,12 @@ def main() -> int:
                 "--out", str(out_p), "--out-format", "cube", "--json",
             ], ld_lib_path=ldp)
             expect_rc(p, 0, "gen_warm_cube")
-        assert sha256_file(c1) == sha256_file(c2)
+        check(sha256_file(c1) == sha256_file(c2), 'sha256_file(c1) == sha256_file(c2)')
 
         p = run_cli(bin_path, ["lut-validate", "--in", str(c1), "--json"], ld_lib_path=ldp)
         expect_rc(p, 0, "validate_warm_cube")
         vj = json.loads(p.stdout)
-        assert vj["valid"] and vj["dim"] == 17 and vj["entries"] == 4913
+        check(vj["valid"] and vj["dim"] == 17 and vj["entries"] == 4913, 'vj["valid"] and vj["dim"] == 17 and vj["entries"] == 4913')
 
         t1 = work / "warm_tile8x8_r1.raw"
         t2 = work / "warm_tile8x8_r2.raw"
@@ -279,11 +389,11 @@ def main() -> int:
                 "--out-format", "tile8x8", "--json",
             ], ld_lib_path=ldp)
             expect_rc(p, 0, "cube_to_tile8x8")
-        assert t1.stat().st_size == 786432 and sha256_file(t1) == sha256_file(t2)
+        check(t1.stat().st_size == 786432 and sha256_file(t1) == sha256_file(t2), 't1.stat().st_size == 786432 and sha256_file(t1) == sha256_file(t2)')
 
         p = run_cli(bin_path, ["lut-validate", "--in", str(t1), "--format", "tile8x8", "--json"], ld_lib_path=ldp)
         expect_rc(p, 0, "validate_tile8x8")
-        assert json.loads(p.stdout)["dim"] == 64
+        check(json.loads(p.stdout)["dim"] == 64, 'json.loads(p.stdout)["dim"] == 64')
 
         xl1 = work / "warm_tile8x8_u16_r1.xl3d"
         xl2 = work / "warm_tile8x8_u16_r2.xl3d"
@@ -294,11 +404,11 @@ def main() -> int:
                 "--layout", "tile8x8", "--sample-fmt", "u16", "--json",
             ], ld_lib_path=ldp)
             expect_rc(p, 0, "tile_to_xl3d")
-        assert sha256_file(xl1) == sha256_file(xl2)
+        check(sha256_file(xl1) == sha256_file(xl2), 'sha256_file(xl1) == sha256_file(xl2)')
 
         p = run_cli(bin_path, ["lut-validate", "--in", str(xl1), "--json"], ld_lib_path=ldp)
         expect_rc(p, 0, "validate_xl3d")
-        assert json.loads(p.stdout)["has_crc32"] is True
+        check(json.loads(p.stdout)["has_crc32"] is True, 'json.loads(p.stdout)["has_crc32"] is True')
 
         # Single-byte tamper on XL3D must fail (rc=1)
         bad_xl = work / "warm_tampered.xl3d"
@@ -318,7 +428,7 @@ def main() -> int:
         ], ld_lib_path=ldp)
         expect_rc(p, 0, "lut_apply_compare_tet")
         mj = json.loads(p.stdout)
-        assert mj["pixels"] == 16384 and mj["max_abs_err"] <= 1 and mj["psnr_db"] >= 58.0
+        check(mj["pixels"] == 16384 and mj["max_abs_err"] <= 1 and mj["psnr_db"] >= 58.0, 'mj["pixels"] == 16384 and mj["max_abs_err"] <= 1 and mj["psnr_db"] >= 58.0')
 
         p = run_cli(bin_path, [
             "lut-apply", "--lut", str(xl1), "--gen-test-frame", "128x128",
@@ -327,7 +437,7 @@ def main() -> int:
         ], ld_lib_path=ldp)
         expect_rc(p, 0, "lut_apply_fixed_ref")
         mj2 = json.loads(p.stdout)
-        assert mj2["max_abs_err"] <= 1 and mj2["psnr_db"] >= 58.0
+        check(mj2["max_abs_err"] <= 1 and mj2["psnr_db"] >= 58.0, 'mj2["max_abs_err"] <= 1 and mj2["psnr_db"] >= 58.0')
         passed += 2
 
         # 4. Malformed .cube rejection (NaN, Inf, out-of-range) & ASan OOB auto-detect regression
@@ -340,14 +450,14 @@ def main() -> int:
         ascii_786k.write_bytes(b"A" * 786432)
         p = run_cli(bin_path, ["lut-validate", "--in", str(ascii_786k), "--format", "auto", "--json"], ld_lib_path=ldp)
         expect_rc(p, 0, "ascii_786k_autodetect_no_oob")
-        assert json.loads(p.stdout)["format"] == "tile8x8"
+        check(json.loads(p.stdout)["format"] == "tile8x8", 'json.loads(p.stdout)["format"] == "tile8x8"')
 
         # Verify repo open_identity_5.cube preset if present
         preset_cube = Path(__file__).resolve().parent.parent / "presets/open_identity_5.cube"
         if preset_cube.is_file():
             p = run_cli(bin_path, ["lut-validate", "--in", str(preset_cube), "--json"], ld_lib_path=ldp)
             expect_rc(p, 0, "preset_open_identity_5_valid")
-            assert json.loads(p.stdout)["dim"] == 5
+            check(json.loads(p.stdout)["dim"] == 5, 'json.loads(p.stdout)["dim"] == 5')
 
         # Round-2 adversarial CLI regressions:
         # 4a. Uninitialized stack `diag` regression on invalid tile8x8 & XL3D in lut-convert (under ASan pattern-init!)
@@ -402,7 +512,7 @@ def main() -> int:
         tile_xl_pix.write_bytes(b"XL3D" + b"\x40" * (786432 - 4))
         p = run_cli(bin_path, ["lut-validate", "--in", str(tile_xl_pix), "--format", "auto", "--json"], ld_lib_path=ldp)
         expect_rc(p, 0, "tile8x8_xl3d_pixels_autodetect")
-        assert json.loads(p.stdout)["format"] == "tile8x8"
+        check(json.loads(p.stdout)["format"] == "tile8x8", 'json.loads(p.stdout)["format"] == "tile8x8"')
 
         trunc_xl = work / "trunc_xl3d_786k.xl3d"
         trunc_xl.write_bytes(b"XL3D\x01\x00\x02\x00\x40\x00" + b"\x00" * (786432 - 10))
@@ -419,11 +529,11 @@ def main() -> int:
         tail_cmt = ("#" + ("z" * (rem - 2)) + "\n") if rem >= 2 else ""
         cube_786k = work / "long_hdr_786k.cube"
         cube_786k.write_bytes((pad_line * n_full + tail_cmt + body_cube).encode("ascii"))
-        assert cube_786k.stat().st_size == 786432
+        check(cube_786k.stat().st_size == 786432, 'cube_786k.stat().st_size == 786432')
         p = run_cli(bin_path, ["lut-validate", "--in", str(cube_786k), "--format", "auto", "--json"], ld_lib_path=ldp)
         expect_rc(p, 0, "cube_786k_long_hdr_autodetect")
         cj = json.loads(p.stdout)
-        assert cj["format"] == "cube" and cj["dim"] == 2
+        check(cj["format"] == "cube" and cj["dim"] == 2, 'cj["format"] == "cube" and cj["dim"] == 2')
 
         # 4f. Option errors must return rc=2 with non-empty stderr (expect_rc enforces stderr!)
         expect_rc(run_cli(bin_path, ["rpmsg-encode", "--channel", "99"], ld_lib_path=ldp), 2, "bad_channel_stderr")
@@ -478,7 +588,7 @@ def main() -> int:
             "lut-convert", "--in", str(nu64_cube), "--out", str(t_tet),
             "--out-format", "tile8x8", "--interp", "tetrahedral",
         ], ld_lib_path=ldp), 0, "nu64_tile8x8_tetrahedral")
-        assert sha256_file(t_tri) != sha256_file(t_tet), "64^3 non-unit tile8x8 ignored --interp!"
+        check(sha256_file(t_tri) != sha256_file(t_tet), "64^3 non-unit tile8x8 ignored --interp!")
         passed += 21
 
         # 5. RPMSG encode / inspect round-trip + tamper + invalid CANCEL_PID rejection
@@ -493,7 +603,7 @@ def main() -> int:
         p = run_cli(bin_path, ["rpmsg-inspect", "--in", str(rp_f), "--json"], ld_lib_path=ldp)
         expect_rc(p, 0, "rpmsg_inspect_frame")
         rj = json.loads(p.stdout)
-        assert rj["valid"] and rj["cmd"] == 100 and rj["seq_no"] == 42 and rj["payload_len"] == 4
+        check(rj["valid"] and rj["cmd"] == 100 and rj["seq_no"] == 42 and rj["payload_len"] == 4, 'rj["valid"] and rj["cmd"] == 100 and rj["seq_no"] == 42 and rj["payload_len"] == 4')
 
         bad_rp = work / "cancel_pid_bad.xrpm"
         raw_rp = bytearray(rp_f.read_bytes())
@@ -536,7 +646,7 @@ def main() -> int:
         p = run_cli(bin_path, ["probe-dev", "--dev", "/dev/xvp_queue", "--mock", "--json"], ld_lib_path=ldp)
         expect_rc(p, 0, "probe_dev_mock_json")
         pdj = json.loads(p.stdout)
-        assert (
+        check(
             pdj["ok"] is True
             and pdj["probed"] is True
             and pdj["mock"] is True
@@ -553,26 +663,28 @@ def main() -> int:
             and pdj["queue_state"]["detected_queues"] == 4
             and pdj["queue_state"]["max_priority"] == 3
             and pdj["queue_state"]["exception_active"] is False
-            and pdj["limits"]["open_op_id_min"] == "0x80000000"
+            and pdj["limits"]["open_op_id_min"] == "0x80000000",
+            'pdj["ok"] is True and pdj["probed"] is True and pdj["mock"] is True and pdj["errno"] == 0 and pdj...',
         )
 
         p = run_cli(bin_path, ["probe-dev", "--mock"], ld_lib_path=ldp)
         expect_rc(p, 0, "probe_dev_mock_text")
-        assert "queues=4" in p.stdout and "max_prio=3" in p.stdout
+        check("queues=4" in p.stdout and "max_prio=3" in p.stdout, '"queues=4" in p.stdout and "max_prio=3" in p.stdout')
 
         p = run_cli(bin_path, ["probe-dev", "--mock", "--mdr-dev", "/dev/xrp-mdr", "--json"], ld_lib_path=ldp)
         expect_rc(p, 0, "probe_dev_mock_mdr_absent")
         pdj_mdr = json.loads(p.stdout)
-        assert pdj_mdr["ok"] is True and pdj_mdr["mdr"]["checked"] is True and pdj_mdr["mdr"]["present"] is False
+        check(pdj_mdr["ok"] is True and pdj_mdr["mdr"]["checked"] is True and pdj_mdr["mdr"]["present"] is False, 'pdj_mdr["ok"] is True and pdj_mdr["mdr"]["checked"] is True and pdj_mdr["mdr"]["present"] is False')
 
         p = run_cli(bin_path, ["probe-dev", "--mock", "--mdr-dev", "/dev/custom_mdr", "--json"], ld_lib_path=ldp)
         expect_rc(p, 0, "probe_dev_mock_custom_mdr_absent")
         pdj_cmdr = json.loads(p.stdout)
-        assert (
+        check(
             pdj_cmdr["ok"] is True
             and pdj_cmdr["mdr"]["checked"] is True
             and pdj_cmdr["mdr"]["present"] is False
-            and pdj_cmdr["mdr"]["rc"] == -2
+            and pdj_cmdr["mdr"]["rc"] == -2,
+            'pdj_cmdr["ok"] is True and pdj_cmdr["mdr"]["checked"] is True and pdj_cmdr["mdr"]["present"] is F...',
         )
 
         p = run_cli(
@@ -582,53 +694,55 @@ def main() -> int:
         )
         expect_rc(p, 1, "probe_dev_mock_aliased_mdr_enotty")
         pdj_alias = json.loads(p.stdout)
-        assert pdj_alias["ok"] is False and pdj_alias["stage"] == "mdr_query" and pdj_alias["neg_errno"] == -25
+        check(pdj_alias["ok"] is False and pdj_alias["stage"] == "mdr_query" and pdj_alias["neg_errno"] == -25, 'pdj_alias["ok"] is False and pdj_alias["stage"] == "mdr_query" and pdj_alias["neg_errno"] == -25')
 
         # POSIX fail-closed checks: regular file (-ENODEV), leaf symlink (-ELOOP), parent symlink (-ELOOP),
         # FIFO (-ENODEV), missing node (-ENOENT), real /dev/null char dev (-ENOTTY)
         p = run_cli(bin_path, ["probe-dev", "--dev", str(c1), "--json"], ld_lib_path=ldp)
         expect_rc(p, 1, "probe_dev_rejects_regfile")
         rj_reg = json.loads(p.stdout)
-        assert (
+        check(
             rj_reg["ok"] is False
             and rj_reg["node"]["is_chr"] is False
             and rj_reg["neg_errno"] == -19
             and rj_reg["ioctls"]["unmap_noop_attempted"] is False
             and rj_reg["ioctls"]["unmap_noop_rc"] is None
             and rj_reg["ioctls"]["cancel_bounds_attempted"] is False
-            and rj_reg["ioctls"]["cancel_bounds_rc"] is None
+            and rj_reg["ioctls"]["cancel_bounds_rc"] is None,
+            'rj_reg["ok"] is False and rj_reg["node"]["is_chr"] is False and rj_reg["neg_errno"] == -19 and rj...',
         )
 
         p = run_cli(bin_path, ["probe-dev", "--dev", str(leaf_lnk), "--json"], ld_lib_path=ldp)
         expect_rc(p, 1, "probe_dev_rejects_leaf_symlink")
         rj_lnk = json.loads(p.stdout)
-        assert rj_lnk["ok"] is False and rj_lnk["node"]["is_symlink"] is True and rj_lnk["neg_errno"] == -40
+        check(rj_lnk["ok"] is False and rj_lnk["node"]["is_symlink"] is True and rj_lnk["neg_errno"] == -40, 'rj_lnk["ok"] is False and rj_lnk["node"]["is_symlink"] is True and rj_lnk["neg_errno"] == -40')
 
         p = run_cli(bin_path, ["probe-dev", "--dev", str(dir_lnk / "xvp_queue"), "--json"], ld_lib_path=ldp)
         expect_rc(p, 1, "probe_dev_rejects_parent_symlink")
         rj_pdir = json.loads(p.stdout)
-        assert rj_pdir["ok"] is False and rj_pdir["neg_errno"] == -40
+        check(rj_pdir["ok"] is False and rj_pdir["neg_errno"] == -40, 'rj_pdir["ok"] is False and rj_pdir["neg_errno"] == -40')
 
         p = run_cli(bin_path, ["probe-dev", "--dev", str(fifo_p), "--json"], ld_lib_path=ldp)
         expect_rc(p, 1, "probe_dev_rejects_fifo")
         rj_fifo = json.loads(p.stdout)
-        assert rj_fifo["ok"] is False and rj_fifo["neg_errno"] == -19
+        check(rj_fifo["ok"] is False and rj_fifo["neg_errno"] == -19, 'rj_fifo["ok"] is False and rj_fifo["neg_errno"] == -19')
 
         p = run_cli(bin_path, ["probe-dev", "--dev", str(work / "nonexistent_xvp"), "--json"], ld_lib_path=ldp)
         expect_rc(p, 1, "probe_dev_missing_enoent")
         rj_miss = json.loads(p.stdout)
-        assert (
+        check(
             rj_miss["ok"] is False
             and rj_miss["node"]["exists"] is False
             and rj_miss["neg_errno"] == -2
             and rj_miss["ioctls"]["unmap_noop_rc"] is None
-            and rj_miss["ioctls"]["cancel_bounds_rc"] is None
+            and rj_miss["ioctls"]["cancel_bounds_rc"] is None,
+            'rj_miss["ok"] is False and rj_miss["node"]["exists"] is False and rj_miss["neg_errno"] == -2 and ...',
         )
 
         p = run_cli(bin_path, ["probe-dev", "--dev", "/dev/null", "--json"], ld_lib_path=ldp)
         expect_rc(p, 1, "probe_dev_devnull_enotty")
         rj_null = json.loads(p.stdout)
-        assert (
+        check(
             rj_null["ok"] is False
             and rj_null["node"]["is_chr"] is True
             and rj_null["device_opened"] is True
@@ -636,7 +750,8 @@ def main() -> int:
             and rj_null["ioctls"]["unmap_noop_rc"] == -25
             and rj_null["ioctls"]["cancel_bounds_attempted"] is False
             and rj_null["ioctls"]["cancel_bounds_rc"] is None
-            and rj_null["neg_errno"] == -25
+            and rj_null["neg_errno"] == -25,
+            'rj_null["ok"] is False and rj_null["node"]["is_chr"] is True and rj_null["device_opened"] is True...',
         )
 
         # CLI usage errors for probe-dev -> rc=2 + non-empty stderr
@@ -665,7 +780,7 @@ def main() -> int:
         )
         expect_rc(p, 0, "submit_xrp_mock_json")
         sj = json.loads(p.stdout)
-        assert (
+        check(
             sj["ok"] is True
             and sj["submitted"] is True
             and sj["mock"] is True
@@ -701,9 +816,10 @@ def main() -> int:
             and sj["ioctls"]["unmap_cmd"] == "0xc0185805"
             and sj["ioctls"]["enqueue_cmd"] == "0xcdf85801"
             and sj["ioctls"]["wait_cmd"] == "0xcdf85803"
-            and sj["ioctls"]["cancel_cmd"] == "0xc00c5802"
+            and sj["ioctls"]["cancel_cmd"] == "0xc00c5802",
+            'sj["ok"] is True and sj["submitted"] is True and sj["mock"] is True and sj["neg_errno"] == 0 and ...',
         )
-        assert sub_out.read_bytes() == sub_payload
+        check(sub_out.read_bytes() == sub_payload, 'sub_out.read_bytes() == sub_payload')
 
         # Text mode with UUID-formatted --nsid
         p = run_cli(
@@ -712,7 +828,7 @@ def main() -> int:
             ld_lib_path=ldp,
         )
         expect_rc(p, 0, "submit_xrp_mock_text")
-        assert "OK dev=/dev/xvp_queue mock=1" in p.stdout and "map=2 unmap=2 sync=6" in p.stdout
+        check("OK dev=/dev/xvp_queue mock=1" in p.stdout and "map=2 unmap=2 sync=6" in p.stdout, '"OK dev=/dev/xvp_queue mock=1" in p.stdout and "map=2 unmap=2 sync=6" in p.stdout')
 
         # Mock timeout -> automatic XRP_IOCTL_CANCEL + symmetric UNMAP + --out NOT created!
         p = run_cli(
@@ -726,7 +842,7 @@ def main() -> int:
         )
         expect_rc(p, 1, "submit_xrp_mock_timeout_cancel")
         tj = json.loads(p.stdout)
-        assert (
+        check(
             tj["ok"] is False
             and tj["neg_errno"] == -110
             and tj["stage"] == "wait_timeout"
@@ -737,9 +853,10 @@ def main() -> int:
             and tj["lifecycle"]["cancel_attempted"] is True
             and tj["lifecycle"]["cancel_rc"] == 0
             and tj["lifecycle"]["cancel_busy"] is False
-            and tj["lifecycle"]["unmap_deferred_to_release"] is False
+            and tj["lifecycle"]["unmap_deferred_to_release"] is False,
+            'tj["ok"] is False and tj["neg_errno"] == -110 and tj["stage"] == "wait_timeout" and tj["dmabuf"][...',
         )
-        assert not sub_timeout_out.exists()
+        check(not sub_timeout_out.exists(), 'not sub_timeout_out.exists()')
 
         # Mock timeout + in-flight CANCEL -EBUSY -> SMMU-safe close(xvp_fd) deferred release (zero leak)
         p = run_cli(
@@ -753,7 +870,7 @@ def main() -> int:
         )
         expect_rc(p, 1, "submit_xrp_mock_timeout_cancel_busy")
         bj = json.loads(p.stdout)
-        assert (
+        check(
             bj["ok"] is False
             and bj["neg_errno"] == -110
             and bj["stage"] == "wait_timeout"
@@ -766,9 +883,10 @@ def main() -> int:
             and bj["lifecycle"]["cancel_status"] == 1
             and bj["lifecycle"]["cancel_busy"] is True
             and bj["lifecycle"]["drain_completed"] is False
-            and bj["lifecycle"]["unmap_deferred_to_release"] is True
+            and bj["lifecycle"]["unmap_deferred_to_release"] is True,
+            'bj["ok"] is False and bj["neg_errno"] == -110 and bj["stage"] == "wait_timeout" and bj["dmabuf"][...',
         )
-        assert not sub_timeout_out.exists()
+        check(not sub_timeout_out.exists(), 'not sub_timeout_out.exists()')
 
         # Out-of-bounds priority > 3 and stock op_id < 0x80000000 rejected fail-closed
         p = run_cli(
@@ -777,7 +895,7 @@ def main() -> int:
             ld_lib_path=ldp,
         )
         expect_rc(p, 1, "submit_xrp_priority_oob")
-        assert json.loads(p.stdout)["neg_errno"] == -34
+        check(json.loads(p.stdout)["neg_errno"] == -34, 'json.loads(p.stdout)["neg_errno"] == -34')
 
         p = run_cli(
             bin_path,
@@ -785,7 +903,7 @@ def main() -> int:
             ld_lib_path=ldp,
         )
         expect_rc(p, 1, "submit_xrp_stock_op_id_rejected")
-        assert json.loads(p.stdout)["neg_errno"] == -1
+        check(json.loads(p.stdout)["neg_errno"] == -1, 'json.loads(p.stdout)["neg_errno"] == -1')
 
         # Aliased --heap == --dev in mock fails closed with -ENOTTY
         p = run_cli(
@@ -797,7 +915,7 @@ def main() -> int:
             ld_lib_path=ldp,
         )
         expect_rc(p, 1, "submit_xrp_mock_aliased_heap_enotty")
-        assert json.loads(p.stdout)["neg_errno"] == -25
+        check(json.loads(p.stdout)["neg_errno"] == -25, 'json.loads(p.stdout)["neg_errno"] == -25')
 
         # POSIX fail-closed checks: /dev/null (-ENOTTY), regfile (-ENODEV), symlink (-ELOOP), missing (-ENOENT)
         p = run_cli(
@@ -806,7 +924,7 @@ def main() -> int:
             ld_lib_path=ldp,
         )
         expect_rc(p, 1, "submit_xrp_devnull_enotty")
-        assert json.loads(p.stdout)["neg_errno"] == -25 and json.loads(p.stdout)["stage"] == "abi_check"
+        check(json.loads(p.stdout)["neg_errno"] == -25 and json.loads(p.stdout)["stage"] == "abi_check", 'json.loads(p.stdout)["neg_errno"] == -25 and json.loads(p.stdout)["stage"] == "abi_check"')
 
         p = run_cli(
             bin_path,
@@ -814,7 +932,7 @@ def main() -> int:
             ld_lib_path=ldp,
         )
         expect_rc(p, 1, "submit_xrp_regfile_enodev")
-        assert json.loads(p.stdout)["neg_errno"] == -19
+        check(json.loads(p.stdout)["neg_errno"] == -19, 'json.loads(p.stdout)["neg_errno"] == -19')
 
         p = run_cli(
             bin_path,
@@ -822,7 +940,7 @@ def main() -> int:
             ld_lib_path=ldp,
         )
         expect_rc(p, 1, "submit_xrp_symlink_eloop")
-        assert json.loads(p.stdout)["neg_errno"] == -40
+        check(json.loads(p.stdout)["neg_errno"] == -40, 'json.loads(p.stdout)["neg_errno"] == -40')
 
         p = run_cli(
             bin_path,
@@ -830,7 +948,7 @@ def main() -> int:
             ld_lib_path=ldp,
         )
         expect_rc(p, 1, "submit_xrp_missing_enoent")
-        assert json.loads(p.stdout)["neg_errno"] == -2
+        check(json.loads(p.stdout)["neg_errno"] == -2, 'json.loads(p.stdout)["neg_errno"] == -2')
 
         # --out targeting symlink must be refused fail-closed (-ELOOP)
         out_sym = work / "submit_out_symlink"
@@ -843,7 +961,7 @@ def main() -> int:
             ld_lib_path=ldp,
         )
         expect_rc(p, 1, "submit_xrp_out_symlink_eloop")
-        assert json.loads(p.stdout)["neg_errno"] == -40 and json.loads(p.stdout)["stage"] == "write_out"
+        check(json.loads(p.stdout)["neg_errno"] == -40 and json.loads(p.stdout)["stage"] == "write_out", 'json.loads(p.stdout)["neg_errno"] == -40 and json.loads(p.stdout)["stage"] == "write_out"')
 
         # Usage errors -> rc=2
         expect_rc(run_cli(bin_path, ["submit-xrp", "--mock"], ld_lib_path=ldp), 2, "submit_xrp_missing_in_rc2")
@@ -851,52 +969,94 @@ def main() -> int:
         expect_rc(run_cli(bin_path, ["submit-xrp", "--mock", "--in", str(sub_in), "--mock-cancel-busy"], ld_lib_path=ldp), 2, "submit_xrp_mock_cancel_busy_without_timeout_rc2")
         expect_rc(run_cli(bin_path, ["submit-xrp", "--mock", "--in", str(sub_in), "--nsid", "deadbeef"], ld_lib_path=ldp), 2, "submit_xrp_bad_nsid_rc2")
         expect_rc(run_cli(bin_path, ["submit-xrp", "--mock", "--in", str(sub_in), "--timeout-ms", "0"], ld_lib_path=ldp), 2, "submit_xrp_zero_timeout_rc2")
-        passed += 17
+        # P1-02: stock sram.bin cmd_type redirected to handshake / pil-run (rc=2) and strict sram backend refused (-EOPNOTSUPP)
+        for stock_ct, expect_hint in (("0x21", "handshake"), ("0x31", "pil-run"), ("0x41", "pil-run"), ("0x51", "pil-run")):
+            p_sc = run_cli(
+                bin_path,
+                ["submit-xrp", "--mock", "--in", str(sub_in), "--cmd-type", stock_ct],
+                ld_lib_path=ldp,
+            )
+            expect_rc(p_sc, 2, f"submit_xrp_reject_stock_cmd_{stock_ct}")
+            check(expect_hint in p_sc.stderr, f"missing '{expect_hint}' guidance in {p_sc.stderr!r}")
+        p_ss = run_cli(
+            bin_path,
+            ["submit-xrp", "--mock", "--mock-strict-sram", "--in", str(sub_in), "--out", str(work / "strict_out.bin"), "--json"],
+            ld_lib_path=ldp,
+        )
+        expect_rc(p_ss, 1, "submit_xrp_strict_sram_refused")
+        ssj = json.loads(p_ss.stdout)
+        check(
+            ssj["ok"] is False and ssj["stage"] == "backend_compat" and ssj["neg_errno"] == -95
+            and ssj["lifecycle"]["enqueued"] is False and not (work / "strict_out.bin").exists(),
+            f"P1-02 strict sram backend not cleanly blocked: {ssj}",
+        )
+        # P1-01: submit-xrp out-size < in_len rejected without creating output
+        p_trunc = run_cli(
+            bin_path,
+            ["submit-xrp", "--mock", "--in", str(sub_in), "--out-size", "16", "--out", str(work / "trunc_out.bin"), "--json"],
+            ld_lib_path=ldp,
+        )
+        expect_rc(p_trunc, 1, "submit_xrp_out_size_lt_in_rejected")
+        check(not (work / "trunc_out.bin").exists(), "trunc_out.bin must not be created")
+        passed += 23
 
         # 6c. handshake (0x21 -> 0x22) CLI E2E checks (Mock + POSIX fail-closed)
         p = run_cli(bin_path, ["handshake", "--mock", "--priority", "1", "--timeout-ms", "500", "--json"], ld_lib_path=ldp)
         expect_rc(p, 0, "handshake_mock_json")
         hsj = json.loads(p.stdout)
-        assert (
+        check(
             hsj["ok"] is True
             and hsj["handshake"] is True
             and hsj["mock"] is True
             and hsj["req_cmd_type"] == "0x21"
             and hsj["resp_cmd_type"] == "0x22"
             and hsj["total_cycle"] == 256
-            and hsj["lifecycle"]["wait_completed"] is True
+            and hsj["lifecycle"]["wait_completed"] is True,
+            'hsj["ok"] is True and hsj["handshake"] is True and hsj["mock"] is True and hsj["req_cmd_type"] ==...',
         )
 
         p = run_cli(bin_path, ["handshake", "--mock", "--mock-timeout", "--mock-cancel-busy", "--json"], ld_lib_path=ldp)
         expect_rc(p, 1, "handshake_mock_timeout_busy")
         hsb = json.loads(p.stdout)
-        assert (
+        check(
             hsb["ok"] is False
             and hsb["neg_errno"] == -110
             and hsb["lifecycle"]["timed_out"] is True
             and hsb["lifecycle"]["cancel_rc"] == -16
-            and hsb["lifecycle"]["cancel_busy"] is True
+            and hsb["lifecycle"]["cancel_busy"] is True,
+            'hsb["ok"] is False and hsb["neg_errno"] == -110 and hsb["lifecycle"]["timed_out"] is True and hsb...',
         )
 
         p = run_cli(bin_path, ["handshake", "--dev", "/dev/null", "--json"], ld_lib_path=ldp)
         expect_rc(p, 1, "handshake_devnull_enotty")
-        assert json.loads(p.stdout)["neg_errno"] == -25 and json.loads(p.stdout)["stage"] == "abi_check"
+        check(json.loads(p.stdout)["neg_errno"] == -25 and json.loads(p.stdout)["stage"] == "abi_check", 'json.loads(p.stdout)["neg_errno"] == -25 and json.loads(p.stdout)["stage"] == "abi_check"')
 
         expect_rc(run_cli(bin_path, ["handshake", "--mock-timeout"], ld_lib_path=ldp), 2, "handshake_mock_timeout_without_mock_rc2")
         expect_rc(run_cli(bin_path, ["pil-run", "--mock"], ld_lib_path=ldp), 2, "pil_run_missing_elf_rc2")
         passed += 5
 
         # 7. Plugin template .so / .xvdp validation + single-byte tamper + runtime ctypes check + PIL lifecycle E2E
+        # P1-10C: Strictly consume current-round PLUGIN-MANIFEST.json (reject missing/stale/unmanifested files).
         if args.plugin_dir:
             pdir = Path(args.plugin_dir).resolve()
-            for xvdp in sorted(pdir.glob("*.xvdp")):
+            pmanifest = load_and_verify_plugin_manifest(
+                pdir,
+                Path(args.plugin_manifest) if args.plugin_manifest else None,
+                args.expected_plugin_manifest_sha256,
+            )
+            passed += 1
+            xvdp_names = sorted(k for k in pmanifest["files"] if k.endswith(".xvdp"))
+            check(len(xvdp_names) > 0, "PLUGIN-MANIFEST.json contains zero .xvdp entries")
+            for xvdp_name in xvdp_names:
+                xvdp = pdir / xvdp_name
                 p = run_cli(bin_path, ["plugin-check", "--in", str(xvdp), "--json"], ld_lib_path=ldp)
                 expect_rc(p, 0, f"plugin_check_{xvdp.name}")
                 pj = json.loads(p.stdout)
                 if pj["arch"] == "xtensa":
-                    assert pj["valid"] and pj["wx_segs"] == 2 and pj["sram_xtlib_compat"] is True and pj["mmio_clean"]
+                    check(pmanifest["xtensa_built"] is True, f"unexpected xtensa .xvdp {xvdp.name} when xtensa_built=False")
+                    check(pj["valid"] and pj["wx_segs"] == 2 and pj["sram_xtlib_compat"] is True and pj["mmio_clean"], 'pj["valid"] and pj["wx_segs"] == 2 and pj["sram_xtlib_compat"] is True and pj["mmio_clean"]')
                 else:
-                    assert pj["valid"] and pj["wx_segs"] == 0 and pj["mmio_clean"]
+                    check(pj["valid"] and pj["wx_segs"] == 0 and pj["mmio_clean"], 'pj["valid"] and pj["wx_segs"] == 0 and pj["mmio_clean"]')
                     # R2 P1-1: --xtensa-xtlib-compat MUST reject non-Xtensa .xvdp fail-closed!
                     expect_rc(
                         run_cli(bin_path, ["plugin-check", "--in", str(xvdp), "--xtensa-xtlib-compat"], ld_lib_path=ldp),
@@ -904,29 +1064,33 @@ def main() -> int:
                     )
                 passed += 1
             # R2 P1-2: --allow-xtensa-legacy-wx and --xtensa-xtlib-compat are mutually exclusive (rc=2)
-            sample_xvdp = next(pdir.glob("*.xvdp"), None)
-            if sample_xvdp:
-                expect_rc(
-                    run_cli(
-                        bin_path,
-                        ["plugin-check", "--in", str(sample_xvdp), "--allow-xtensa-legacy-wx", "--xtensa-xtlib-compat"],
-                        ld_lib_path=ldp,
-                    ),
-                    2, "plugin_check_mutually_exclusive_flags_rc2",
-                )
-                passed += 1
-            if sample_xvdp:
-                bad_pkg = work / "bad_plugin.xvdp"
-                raw_pkg = bytearray(sample_xvdp.read_bytes())
-                raw_pkg[-3] ^= 0x10
-                bad_pkg.write_bytes(raw_pkg)
-                expect_rc(run_cli(bin_path, ["plugin-check", "--in", str(bad_pkg)], ld_lib_path=ldp), 1, "xvdp_tamper_rejected")
-                passed += 1
-            passed += verify_plugin_so_runtime(pdir, t1)
+            sample_xvdp = pdir / xvdp_names[0]
+            expect_rc(
+                run_cli(
+                    bin_path,
+                    ["plugin-check", "--in", str(sample_xvdp), "--allow-xtensa-legacy-wx", "--xtensa-xtlib-compat"],
+                    ld_lib_path=ldp,
+                ),
+                2, "plugin_check_mutually_exclusive_flags_rc2",
+            )
+            passed += 1
+            bad_pkg = work / "bad_plugin.xvdp"
+            raw_pkg = bytearray(sample_xvdp.read_bytes())
+            raw_pkg[-3] ^= 0x10
+            bad_pkg.write_bytes(raw_pkg)
+            expect_rc(run_cli(bin_path, ["plugin-check", "--in", str(bad_pkg)], ld_lib_path=ldp), 1, "xvdp_tamper_rejected")
+            passed += 1
+            has_host_x64 = "linux-x86_64" in pmanifest["cross_targets_built"]
+            passed += verify_plugin_so_runtime(pdir, t1, require_all=has_host_x64)
 
             # 7b. Real freshly-built Xtensa PIL ELF full lifecycle (0x21->0x31->0x41->0x51) & #451 regression!
-            smoke_elf = pdir / "open_pil_smoke-xtensa.elf"
-            if smoke_elf.is_file():
+            # Strictly driven by current-round manifest xtensa_built flag (zero silent skip or stale reuse).
+            if pmanifest["xtensa_built"]:
+                smoke_elf = pdir / "open_pil_smoke-xtensa.elf"
+                check(
+                    smoke_elf.name in pmanifest["files"] and smoke_elf.is_file(),
+                    "xtensa_built=True but open_pil_smoke-xtensa.elf missing from current-round manifest",
+                )
                 pil_in = work / "pil_smoke_in.bin"
                 pil_out = work / "pil_smoke_out.bin"
                 pil_payload = bytes(((idx * 41 + 9) & 0xFF) for idx in range(128))
@@ -943,7 +1107,7 @@ def main() -> int:
                 )
                 expect_rc(p, 0, "pil_run_smoke_xtensa_mock_ok")
                 prj = json.loads(p.stdout)
-                assert (
+                check(
                     prj["ok"] is True
                     and prj["elf_precheck_passed"] is True
                     and prj["xtlib"]["compat_ok"] is True
@@ -955,10 +1119,11 @@ def main() -> int:
                     and prj["exec"]["xvps_magic_ok"] is True
                     and prj["unload"]["ok"] is True
                     and prj["dmabuf"]["map_count"] == 3
-                    and prj["dmabuf"]["unmap_count"] == 3
+                    and prj["dmabuf"]["unmap_count"] == 3,
+                    'prj["ok"] is True and prj["elf_precheck_passed"] is True and prj["xtlib"]["compat_ok"] is True an...',
                 )
                 exp_out = bytes((pil_payload[idx] ^ ((0x78 + idx) & 0xFF)) for idx in range(len(pil_payload)))
-                assert pil_out.read_bytes() == exp_out
+                check(pil_out.read_bytes() == exp_out, 'pil_out.read_bytes() == exp_out')
 
                 # R2 P2-1: explicit --seed 0 must honor key=0x00 verbatim (not default 0xA55A0001)
                 pil_out_zero = work / "pil_smoke_out_seed0.bin"
@@ -972,7 +1137,7 @@ def main() -> int:
                 )
                 expect_rc(p, 0, "pil_run_smoke_seed0_ok")
                 exp_out_zero = bytes((pil_payload[idx] ^ (idx & 0xFF)) for idx in range(len(pil_payload)))
-                assert pil_out_zero.read_bytes() == exp_out_zero
+                check(pil_out_zero.read_bytes() == exp_out_zero, 'pil_out_zero.read_bytes() == exp_out_zero')
                 passed += 1
 
                 # 7c. 256B SMMU prefetch tail guard boundary check (4096B->8192B, 3840B->4096B)
@@ -991,22 +1156,32 @@ def main() -> int:
                     )
                     expect_rc(p, 0, f"pil_run_guard_{req_sz}_ok")
                     gj = json.loads(p.stdout)
-                    assert (
+                    check(
                         gj["ok"] is True
                         and gj["dmabuf"]["prefetch_guard_bytes"] == 256
                         and gj["exec"]["in_bytes"] == req_sz
                         and gj["exec"]["out_bytes"] == req_sz
                         and gj["exec"]["in_aligned_size"] == exp_al
-                        and gj["exec"]["out_aligned_size"] == exp_al
+                        and gj["exec"]["out_aligned_size"] == exp_al,
+                        'gj["ok"] is True and gj["dmabuf"]["prefetch_guard_bytes"] == 256 and gj["exec"]["in_bytes"] == re...',
                     )
                     g_exp = bytes((g_pay[idx] ^ ((0x78 + idx) & 0xFF)) for idx in range(req_sz))
-                    assert g_out.read_bytes() == g_exp
+                    check(g_out.read_bytes() == g_exp, 'g_out.read_bytes() == g_exp')
                     passed += 1
 
                 # 7d. One-stop --kernel-args regression: open_denoise_3x3-xtensa.elf vs host .so golden
                 dn_elf = pdir / "open_denoise_3x3-xtensa.elf"
                 dn_so = pdir / "open_denoise_3x3-linux-x86_64.so"
-                if dn_elf.is_file() and dn_so.is_file():
+                check(
+                    dn_elf.name in pmanifest["files"] and dn_elf.is_file(),
+                    "xtensa_built=True but open_denoise_3x3-xtensa.elf missing from current-round manifest",
+                )
+                if has_host_x64:
+                    check(
+                        dn_so.name in pmanifest["files"] and dn_so.is_file(),
+                        "linux-x86_64 target present but open_denoise_3x3-linux-x86_64.so missing",
+                    )
+                if dn_so.is_file():
                     dw, dh = 128, 128
                     dn_pay = bytearray(dw * dh)
                     for dy in range(dh):
@@ -1030,7 +1205,7 @@ def main() -> int:
                     )
                     expect_rc(p, 0, "pil_run_denoise_3x3_onestop_ok")
                     dj = json.loads(p.stdout)
-                    assert (
+                    check(
                         dj["ok"] is True
                         and dj["exec"]["used_kernel_args"] is True
                         and dj["exec"]["kernel_args"] == [128, 128, 128, 24, 0]
@@ -1042,7 +1217,8 @@ def main() -> int:
                         and dj["exec"]["out_aligned_size"] == 20480
                         and dj["dmabuf"]["map_count"] == 3
                         and dj["dmabuf"]["unmap_count"] == 3
-                        and dj["dmabuf"]["prefetch_guard_bytes"] == 256
+                        and dj["dmabuf"]["prefetch_guard_bytes"] == 256,
+                        'dj["ok"] is True and dj["exec"]["used_kernel_args"] is True and dj["exec"]["kernel_args"] == [128...',
                     )
                     # Cross-check bit-exact vs freshly built open_denoise_3x3-linux-x86_64.so
                     dn_lib = ctypes.CDLL(str(dn_so))
@@ -1063,8 +1239,8 @@ def main() -> int:
                         param0=24,
                         param1=0,
                     )
-                    assert dn_lib.xring_vdsp_plugin_exec(ctypes.byref(dn_args)) == 0
-                    assert dn_out_f.read_bytes() == bytes(dn_ref_arr)
+                    check(dn_lib.xring_vdsp_plugin_exec(ctypes.byref(dn_args)) == 0, 'dn_lib.xring_vdsp_plugin_exec(ctypes.byref(dn_args)) == 0')
+                    check(dn_out_f.read_bytes() == bytes(dn_ref_arr), 'dn_out_f.read_bytes() == bytes(dn_ref_arr)')
 
                     # Missing --kernel-args fails cleanly at exec_status (rc=1, real plugin ERR_RANGE=-34)
                     p = run_cli(
@@ -1078,7 +1254,7 @@ def main() -> int:
                     )
                     expect_rc(p, 1, "pil_run_denoise_missing_kernel_args_fail")
                     dj_miss = json.loads(p.stdout)
-                    assert dj_miss["stage"] == "exec_status" and dj_miss["exec"]["cmd_status"] == 4294967262
+                    check(dj_miss["stage"] == "exec_status" and dj_miss["exec"]["cmd_status"] == 4294967262, 'dj_miss["stage"] == "exec_status" and dj_miss["exec"]["cmd_status"] == 4294967262')
 
                     # Undersized input for 128x128 denoise returns real plugin out_rc == -34
                     dn_small_f = work / "pil_denoise_small.bin"
@@ -1095,18 +1271,28 @@ def main() -> int:
                     )
                     expect_rc(p, 1, "pil_run_denoise_undersized_err_range_34")
                     dj_sm = json.loads(p.stdout)
-                    assert (
+                    check(
                         dj_sm["stage"] == "exec_status"
                         and dj_sm["exec"]["cmd_status"] == 4294967262
                         and dj_sm["exec"]["out_op_id"] == "0x80000002"
-                        and dj_sm["exec"]["out_rc"] == -34
+                        and dj_sm["exec"]["out_rc"] == -34,
+                        'dj_sm["stage"] == "exec_status" and dj_sm["exec"]["cmd_status"] == 4294967262 and dj_sm["exec"]["...',
                     )
                     passed += 3
 
                 # 7e. One-stop --kernel-args + --aux (.xl3d auto-decode & raw tile) regression: open_lut3d_tile8x8
                 lut_elf = pdir / "open_lut3d_tile8x8-xtensa.elf"
                 lut_so = pdir / "open_lut3d_tile8x8-linux-x86_64.so"
-                if lut_elf.is_file() and lut_so.is_file():
+                check(
+                    lut_elf.name in pmanifest["files"] and lut_elf.is_file(),
+                    "xtensa_built=True but open_lut3d_tile8x8-xtensa.elf missing from current-round manifest",
+                )
+                if has_host_x64:
+                    check(
+                        lut_so.name in pmanifest["files"] and lut_so.is_file(),
+                        "linux-x86_64 target present but open_lut3d_tile8x8-linux-x86_64.so missing",
+                    )
+                if lut_so.is_file():
                     lw, lh = 64, 64
                     lut_in_bytes = bytearray(lw * lh * 3)
                     for idx in range(lw * lh):
@@ -1169,7 +1355,7 @@ def main() -> int:
                     )
                     expect_rc(p, 0, "pil_run_lut3d_xl3d_onestop_ok")
                     lj = json.loads(p.stdout)
-                    assert (
+                    check(
                         lj["ok"] is True
                         and lj["exec"]["used_kernel_args"] is True
                         and lj["exec"]["kernel_args"] == [64, 64, 192, 0, 0]
@@ -1184,7 +1370,8 @@ def main() -> int:
                         and lj["exec"]["aux_format"] == "xl3d_decoded_tile8x8"
                         and lj["dmabuf"]["map_count"] == 4
                         and lj["dmabuf"]["unmap_count"] == 4
-                        and lj["dmabuf"]["prefetch_guard_bytes"] == 256
+                        and lj["dmabuf"]["prefetch_guard_bytes"] == 256,
+                        'lj["ok"] is True and lj["exec"]["used_kernel_args"] is True and lj["exec"]["kernel_args"] == [64,...',
                     )
                     # Cross-check bit-exact vs freshly built open_lut3d_tile8x8-linux-x86_64.so
                     lut_lib = ctypes.CDLL(str(lut_so))
@@ -1207,8 +1394,8 @@ def main() -> int:
                         param0=0,
                         param1=0,
                     )
-                    assert lut_lib.xring_vdsp_plugin_exec(ctypes.byref(l_args)) == 0
-                    assert lut_out_warm.read_bytes() == bytes(l_ref_arr)
+                    check(lut_lib.xring_vdsp_plugin_exec(ctypes.byref(l_args)) == 0, 'lut_lib.xring_vdsp_plugin_exec(ctypes.byref(l_args)) == 0')
+                    check(lut_out_warm.read_bytes() == bytes(l_ref_arr), 'lut_out_warm.read_bytes() == bytes(l_ref_arr)')
 
                     # Case B: --aux <identity.raw> raw pass-through produces bit-exact identity frame
                     lut_out_id = work / "pil_lut3d_id_out.bin"
@@ -1225,13 +1412,14 @@ def main() -> int:
                     )
                     expect_rc(p, 0, "pil_run_lut3d_raw_identity_ok")
                     lj_id = json.loads(p.stdout)
-                    assert (
+                    check(
                         lj_id["ok"] is True
                         and lj_id["exec"]["aux_format"] == "raw"
                         and lj_id["exec"]["aux_bytes"] == 786432
-                        and lj_id["exec"]["aux_aligned_size"] == 790528
+                        and lj_id["exec"]["aux_aligned_size"] == 790528,
+                        'lj_id["ok"] is True and lj_id["exec"]["aux_format"] == "raw" and lj_id["exec"]["aux_bytes"] == 78...',
                     )
-                    assert lut_out_id.read_bytes() == bytes(lut_in_bytes)
+                    check(lut_out_id.read_bytes() == bytes(lut_in_bytes), 'lut_out_id.read_bytes() == bytes(lut_in_bytes)')
 
                     # Case C: Tampered .xl3d aux & symlink aux rejected fail-closed
                     bad_xl3d = work / "pil_tampered.xl3d"
@@ -1249,7 +1437,7 @@ def main() -> int:
                         ld_lib_path=ldp,
                     )
                     expect_rc(p, 1, "pil_run_tampered_xl3d_aux_fail")
-                    assert json.loads(p.stdout)["stage"] == "decode_aux_xl3d"
+                    check(json.loads(p.stdout)["stage"] == "decode_aux_xl3d", 'json.loads(p.stdout)["stage"] == "decode_aux_xl3d"')
 
                     aux_sym = work / "pil_aux_symlink"
                     if aux_sym.exists() or aux_sym.is_symlink():
@@ -1266,7 +1454,7 @@ def main() -> int:
                         ld_lib_path=ldp,
                     )
                     expect_rc(p, 1, "pil_run_aux_symlink_eloop")
-                    assert json.loads(p.stdout)["neg_errno"] == -40 and json.loads(p.stdout)["stage"] == "read_aux"
+                    check(json.loads(p.stdout)["neg_errno"] == -40 and json.loads(p.stdout)["stage"] == "read_aux", 'json.loads(p.stdout)["neg_errno"] == -40 and json.loads(p.stdout)["stage"] == "read_aux"')
 
                     # Missing --aux for open_lut3d_tile8x8 fails cleanly at exec_status (ERR_RANGE=-34)
                     p = run_cli(
@@ -1281,7 +1469,7 @@ def main() -> int:
                     )
                     expect_rc(p, 1, "pil_run_lut3d_missing_aux_fail")
                     lj_miss = json.loads(p.stdout)
-                    assert lj_miss["stage"] == "exec_status" and lj_miss["exec"]["cmd_status"] == 4294967262
+                    check(lj_miss["stage"] == "exec_status" and lj_miss["exec"]["cmd_status"] == 4294967262, 'lj_miss["stage"] == "exec_status" and lj_miss["exec"]["cmd_status"] == 4294967262')
 
                     # Case D: Non-64D (17^3 cube) .xl3d auto-resamples to 786,432 B tile8x8 & matches .so bit-exact
                     cube17_xl3d = work / "pil_cool_17_cube.xl3d"
@@ -1323,11 +1511,12 @@ def main() -> int:
                     )
                     expect_rc(p, 0, "pil_run_lut3d_17d_xl3d_resample_ok")
                     lj_c17 = json.loads(p.stdout)
-                    assert (
+                    check(
                         lj_c17["ok"] is True
                         and lj_c17["exec"]["aux_format"] == "xl3d_decoded_tile8x8"
                         and lj_c17["exec"]["aux_bytes"] == 786432
-                        and lj_c17["exec"]["aux_aligned_size"] == 790528
+                        and lj_c17["exec"]["aux_aligned_size"] == 790528,
+                        'lj_c17["ok"] is True and lj_c17["exec"]["aux_format"] == "xl3d_decoded_tile8x8" and lj_c17["exec"...',
                     )
                     c17_tile = cube17_raw.read_bytes()
                     c17_aux_arr = (ctypes.c_ubyte * len(c17_tile)).from_buffer_copy(c17_tile)
@@ -1345,8 +1534,8 @@ def main() -> int:
                         param0=0,
                         param1=0,
                     )
-                    assert lut_lib.xring_vdsp_plugin_exec(ctypes.byref(c17_args)) == 0
-                    assert lut_out_c17.read_bytes() == bytes(c17_ref_arr)
+                    check(lut_lib.xring_vdsp_plugin_exec(ctypes.byref(c17_args)) == 0, 'lut_lib.xring_vdsp_plugin_exec(ctypes.byref(c17_args)) == 0')
+                    check(lut_out_c17.read_bytes() == bytes(c17_ref_arr), 'lut_out_c17.read_bytes() == bytes(c17_ref_arr)')
                     passed += 6
 
                 # 7f. Strict CLI usage rejection (rc=2) for malformed/overflow --kernel-args & conflicts
@@ -1424,13 +1613,75 @@ def main() -> int:
                 )
                 expect_rc(p, 0, "pil_run_smoke_with_kernel_args_no_xvps_misdecode")
                 skj = json.loads(p.stdout)
-                assert (
+                check(
                     skj["ok"] is True
                     and skj["exec"]["xvps_magic_ok"] is True
                     and skj["exec"]["out_op_id"] == "0x00000000"
-                    and skj["exec"]["out_rc"] == 0
+                    and skj["exec"]["out_rc"] == 0,
+                    'skj["ok"] is True and skj["exec"]["xvps_magic_ok"] is True and skj["exec"]["out_op_id"] == "0x000...',
                 )
-                passed += 13
+                # P1-03: smoke 65536B passes, 65537B rejected (no silent truncation!), unequal/1-buf rejected
+                s65536_in = work / "smoke_65536.bin"
+                s65536_out = work / "smoke_65536_out.bin"
+                s65537_in = work / "smoke_65537.bin"
+                s65537_out = work / "smoke_65537_out.bin"
+                s65536_pay = bytes(((idx * 17 + 3) & 0xFF) for idx in range(65536))
+                s65536_in.write_bytes(s65536_pay)
+                s65537_in.write_bytes(s65536_pay + b"\xAB")
+
+                p_s64 = run_cli(
+                    bin_path,
+                    [
+                        "pil-run", "--mock", "--elf", str(smoke_elf),
+                        "--seed", "0x55", "--in", str(s65536_in), "--out", str(s65536_out), "--json",
+                    ],
+                    ld_lib_path=ldp,
+                )
+                expect_rc(p_s64, 0, "pil_run_smoke_65536_ok")
+                check(
+                    len(s65536_out.read_bytes()) == 65536
+                    and s65536_out.read_bytes()[65535] == (s65536_pay[65535] ^ ((0x55 + 255) & 0xFF)),
+                    "P1-03 smoke 65536B output mismatch",
+                )
+
+                p_s65 = run_cli(
+                    bin_path,
+                    [
+                        "pil-run", "--mock", "--elf", str(smoke_elf),
+                        "--seed", "0x55", "--in", str(s65537_in), "--out", str(s65537_out), "--json",
+                    ],
+                    ld_lib_path=ldp,
+                )
+                expect_rc(p_s65, 1, "pil_run_smoke_65537_rejected")
+                check(
+                    json.loads(p_s65.stdout)["ok"] is False
+                    and json.loads(p_s65.stdout)["neg_errno"] == -34
+                    and not s65537_out.exists(),
+                    f"P1-03 smoke 65537B must fail closed without creating output: {p_s65.stdout}",
+                )
+
+                p_smis = run_cli(
+                    bin_path,
+                    [
+                        "pil-run", "--mock", "--elf", str(smoke_elf),
+                        "--in", str(pil_in), "--out-size", "32", "--out", str(work / "smoke_mis.bin"), "--json",
+                    ],
+                    ld_lib_path=ldp,
+                )
+                expect_rc(p_smis, 1, "pil_run_smoke_mismatch_len_rejected")
+                check(not (work / "smoke_mis.bin").exists(), "smoke_mis.bin must not be created")
+
+                p_s1b = run_cli(
+                    bin_path,
+                    [
+                        "pil-run", "--mock", "--elf", str(smoke_elf),
+                        "--out-size", "64", "--out", str(work / "smoke_1buf.bin"), "--json",
+                    ],
+                    ld_lib_path=ldp,
+                )
+                expect_rc(p_s1b, 1, "pil_run_smoke_1buf_rejected")
+                check(not (work / "smoke_1buf.bin").exists(), "smoke_1buf.bin must not be created")
+                passed += 17
 
                 # Reproduce #451 Bug #1 (PH[1].p_flags mutated 7 -> 6):
                 # 1) default fails locally at elf_precheck (-71 -EPROTO) before device open
@@ -1438,7 +1689,7 @@ def main() -> int:
                 raw_elf = bytearray(smoke_elf.read_bytes())
                 phoff = struct.unpack_from("<I", raw_elf, 28)[0]
                 ph1_flags_off = phoff + 32 + 24
-                assert struct.unpack_from("<I", raw_elf, ph1_flags_off)[0] == 7
+                check(struct.unpack_from("<I", raw_elf, ph1_flags_off)[0] == 7, 'struct.unpack_from("<I", raw_elf, ph1_flags_off)[0] == 7')
                 struct.pack_into("<I", raw_elf, ph1_flags_off, 6)
                 bad_ph1 = work / "open_pil_smoke_bad_ph1.elf"
                 bad_ph1.write_bytes(raw_elf)
@@ -1446,7 +1697,7 @@ def main() -> int:
                 p = run_cli(bin_path, ["pil-run", "--mock", "--elf", str(bad_ph1), "--json"], ld_lib_path=ldp)
                 expect_rc(p, 1, "pil_run_bad_ph1_local_precheck")
                 bp1 = json.loads(p.stdout)
-                assert bp1["ok"] is False and bp1["stage"] == "elf_precheck" and bp1["neg_errno"] == -71
+                check(bp1["ok"] is False and bp1["stage"] == "elf_precheck" and bp1["neg_errno"] == -71, 'bp1["ok"] is False and bp1["stage"] == "elf_precheck" and bp1["neg_errno"] == -71')
 
                 p = run_cli(
                     bin_path,
@@ -1455,16 +1706,325 @@ def main() -> int:
                 )
                 expect_rc(p, 1, "pil_run_bad_ph1_repro_451_hang")
                 bp1h = json.loads(p.stdout)
-                assert (
+                check(
                     bp1h["ok"] is False
                     and bp1h["handshake"]["ok"] is True
                     and bp1h["stage"] == "register_timeout"
                     and bp1h["neg_errno"] == -110
                     and bp1h["lifecycle"]["cancel_rc"] == -16
                     and bp1h["lifecycle"]["cancel_busy"] is True
-                    and bp1h["lifecycle"]["unmap_deferred_to_release"] is True
+                    and bp1h["lifecycle"]["unmap_deferred_to_release"] is True,
+                    'bp1h["ok"] is False and bp1h["handshake"]["ok"] is True and bp1h["stage"] == "register_timeout" a...',
                 )
                 passed += 3
+
+                # P1-04 L3: --no-unload defers pil_map cleanly to queue_release with zero violations
+                p_nu = run_cli(
+                    bin_path,
+                    ["pil-run", "--mock", "--no-unload", "--elf", str(smoke_elf), "--json"],
+                    ld_lib_path=ldp,
+                )
+                expect_rc(p_nu, 0, "pil_run_no_unload_deferred_clean")
+                nu_j = json.loads(p_nu.stdout)
+                check(
+                    nu_j["ok"] is True
+                    and nu_j["register"]["ok"] is True
+                    and nu_j["unload"]["attempted"] is False
+                    and nu_j["lifecycle"]["unmap_deferred_to_release"] is True
+                    and nu_j["lifecycle"]["deferred_release_pending"] is False
+                    and nu_j["lifecycle"]["cleanup_error_code"] == 0,
+                    f"pil_run --no-unload deferred lifecycle mismatch: {nu_j}",
+                )
+                passed += 1
+
+                # P1-06 L3: Unified host precheck & template xtlib simulator reject mutated dynamic/reloc ELFs
+                import importlib.util
+                spec_bt = importlib.util.spec_from_file_location(
+                    "build_plugin_templates_p106",
+                    Path(__file__).resolve().parent.parent / "plugin_templates" / "build_plugin_templates.py",
+                )
+                check(spec_bt is not None and spec_bt.loader is not None, "load build_plugin_templates module")
+                bt_mod = importlib.util.module_from_spec(spec_bt)
+                spec_bt.loader.exec_module(bt_mod)
+                smoke_raw = smoke_elf.read_bytes()
+                check(bt_mod._verify_xtlib_relocation_simulation(smoke_raw)["xtlib_sim_pass"] is True,
+                      "baseline smoke_elf passes template xtlib simulator")
+
+                e_phoff = struct.unpack_from("<I", smoke_raw, 28)[0]
+                ph0 = struct.unpack_from("<IIIIIIII", smoke_raw, e_phoff + 0 * 32)
+                ph1 = struct.unpack_from("<IIIIIIII", smoke_raw, e_phoff + 1 * 32)
+                ph2 = struct.unpack_from("<IIIIIIII", smoke_raw, e_phoff + 2 * 32)
+                ph3 = struct.unpack_from("<IIIIIIII", smoke_raw, e_phoff + 3 * 32)
+                text_end_vaddr = ph0[2] + ph0[4]
+                data_end_vaddr = ph1[2] + ph1[5]
+                dyn_foff, dyn_fsz = ph3[1], ph3[4]
+                dt_rela_v = 0
+                dt_relasz_v = 0
+                for d_off in range(dyn_foff, dyn_foff + dyn_fsz, 8):
+                    d_tag, d_val = struct.unpack_from("<II", smoke_raw, d_off)
+                    if d_tag == 0:
+                        break
+                    if d_tag == 7:
+                        dt_rela_v = d_val
+                    elif d_tag == 8:
+                        dt_relasz_v = d_val
+                rela_foff = ph2[1] + (dt_rela_v - ph2[2])
+
+                p106_mutations: list[tuple[str, bytes]] = []
+                m_nonull = bytearray(smoke_raw)
+                struct.pack_into("<II", m_nonull, dyn_foff + dyn_fsz - 8, 0x6FFFFFFF, 0)
+                p106_mutations.append(("missing_dt_null", bytes(m_nonull)))
+
+                m_dup = bytearray(smoke_raw)
+                dt_init_val = struct.unpack_from("<I", smoke_raw, dyn_foff + 4)[0]
+                for d_off in range(dyn_foff, dyn_foff + dyn_fsz, 8):
+                    d_tag = struct.unpack_from("<I", smoke_raw, d_off)[0]
+                    if d_tag == 10:
+                        struct.pack_into("<II", m_dup, d_off, 12, dt_init_val)
+                        break
+                p106_mutations.append(("duplicate_dt_init", bytes(m_dup)))
+
+                if dt_relasz_v >= 12:
+                    m_badtype = bytearray(smoke_raw)
+                    struct.pack_into("<I", m_badtype, rela_foff + 4, 1)
+                    p106_mutations.append(("bad_reloc_type", bytes(m_badtype)))
+
+                    m_badtarget = bytearray(smoke_raw)
+                    struct.pack_into("<I", m_badtarget, rela_foff + 0, 0x04000000)
+                    p106_mutations.append(("bad_reloc_offset", bytes(m_badtarget)))
+
+                    # B4: Exact end-boundary target == base + size MUST be rejected by BOTH
+                    # template xtlib simulator AND C host elf_precheck (strict half-open [base, base+size)).
+                    rela_cnt_s = dt_relasz_v // 12
+                    const16_pair_idx: tuple[int, int] | None = None
+                    rel_idx: int | None = None
+                    for ri in range(rela_cnt_s):
+                        ro, rinfo, _ra = struct.unpack_from("<III", smoke_raw, rela_foff + ri * 12)
+                        rt = rinfo & 0xFF
+                        if rt == 35 and ri + 1 < rela_cnt_s and const16_pair_idx is None:
+                            _, rinfo2, _ = struct.unpack_from("<III", smoke_raw, rela_foff + (ri + 1) * 12)
+                            if (rinfo2 & 0xFF) == 20:
+                                const16_pair_idx = (ri, ri + 1)
+                        elif rt == 5 and rel_idx is None:
+                            rel_idx = ri
+                    check(const16_pair_idx is not None, "B4 L3: expected CONST16 pair in smoke_elf")
+                    if const16_pair_idx is not None:
+                        ia, io = const16_pair_idx
+                        for bname, bad_va in (
+                            ("const16_target_eq_text_end", text_end_vaddr),
+                            ("const16_target_eq_data_end", data_end_vaddr),
+                        ):
+                            mb = bytearray(smoke_raw)
+                            struct.pack_into("<I", mb, rela_foff + ia * 12 + 8, bad_va)
+                            struct.pack_into("<I", mb, rela_foff + io * 12 + 8, bad_va)
+                            p106_mutations.append((bname, bytes(mb)))
+                    if rel_idx is not None:
+                        r_off_rel = struct.unpack_from("<I", smoke_raw, rela_foff + rel_idx * 12)[0]
+                        rel_file_off = ph1[1] + (r_off_rel - ph1[2])
+                        for bname, bad_va in (
+                            ("relative_target_eq_text_end", text_end_vaddr),
+                            ("relative_target_eq_data_end", data_end_vaddr),
+                        ):
+                            mb = bytearray(smoke_raw)
+                            struct.pack_into("<I", mb, rel_file_off, bad_va)
+                            p106_mutations.append((bname, bytes(mb)))
+
+                for mname, mbytes in p106_mutations:
+                    mpath = work / f"p106_{mname}.elf"
+                    mpath.write_bytes(mbytes)
+                    sim_failed = False
+                    try:
+                        bt_mod._verify_xtlib_relocation_simulation(mbytes)
+                    except AssertionError:
+                        sim_failed = True
+                    check(sim_failed, f"P1-06 template simulator must reject {mname}")
+                    pm = run_cli(
+                        bin_path,
+                        ["pil-run", "--mock", "--elf", str(mpath), "--json"],
+                        ld_lib_path=ldp,
+                    )
+                    expect_rc(pm, 1, f"p106_host_precheck_reject_{mname}")
+                    pmj = json.loads(pm.stdout)
+                    check(
+                        pmj["ok"] is False and pmj["stage"] == "elf_precheck",
+                        f"P1-06 host precheck must reject {mname} at elf_precheck: {pmj}",
+                    )
+                    passed += 1
+
+        # 7g. Output path overwrite protection (ALL-P0-23)
+        prot_dir = work / "out_prot"
+        prot_dir.mkdir()
+        prot_in = prot_dir / "in_cube.cube"
+        orig_cube_bytes = c1.read_bytes()
+        prot_in.write_bytes(orig_cube_bytes)
+        prot_in_hl = prot_dir / "in_cube_hl.cube"
+        os.link(prot_in, prot_in_hl)
+        prot_out = prot_dir / "ordinary.cube"
+        prot_out.write_bytes(b"KEEP_EXISTING_CUBE")
+
+        # Existing ordinary output refused without --force, allowed with --force
+        expect_rc(
+            run_cli(
+                bin_path,
+                ["lut-convert", "--in", str(prot_in), "--out", str(prot_out), "--out-format", "cube"],
+                ld_lib_path=ldp,
+            ),
+            2, "vdsp_refuse_overwrite_without_force",
+        )
+        check(prot_out.read_bytes() == b"KEEP_EXISTING_CUBE", "vdsp ordinary file altered without --force")
+
+        expect_rc(
+            run_cli(
+                bin_path,
+                ["lut-convert", "--in", str(prot_in), "--out", str(prot_out), "--out-format", "cube", "--force"],
+                ld_lib_path=ldp,
+            ),
+            0, "vdsp_allow_overwrite_with_force",
+        )
+        check(prot_out.read_bytes() == orig_cube_bytes, "vdsp --force output mismatch")
+
+        # Duplicate --force -> rc=2
+        expect_rc(
+            run_cli(
+                bin_path,
+                [
+                    "lut-convert", "--in", str(prot_in), "--out", str(prot_out),
+                    "--out-format", "cube", "--force", "--force",
+                ],
+                ld_lib_path=ldp,
+            ),
+            2, "vdsp_dup_force_rc2",
+        )
+
+        # Output colliding with input (exact, ./ alias, hardlink) refused even with --force
+        for lbl, bad_out in (
+            ("vdsp_out_eq_in_exact", str(prot_in)),
+            ("vdsp_out_eq_in_alias", f"{prot_dir}/./in_cube.cube"),
+            ("vdsp_out_eq_in_hl", str(prot_in_hl)),
+        ):
+            expect_rc(
+                run_cli(
+                    bin_path,
+                    ["lut-convert", "--in", str(prot_in), "--out", bad_out, "--out-format", "cube", "--force"],
+                    ld_lib_path=ldp,
+                ),
+                2, lbl,
+            )
+            check(prot_in.read_bytes() == orig_cube_bytes, f"vdsp input altered by {lbl}")
+
+        # Base firmware targets (.wmfw, sram.bin, renamed WMFW/ELF) refused even with --force
+        base_wmfw = prot_dir / "base.wmfw"
+        base_wmfw.write_bytes(b"WMFW" + b"\x00" * 28)
+        base_sram = prot_dir / "sram.bin"
+        base_sram.write_bytes(b"SRAM_BASE_DATA")
+        renamed_elf = prot_dir / "renamed_elf.bin"
+        renamed_elf.write_bytes(b"\x7fELF" + b"\x00" * 28)
+        for lbl, bad_base in (
+            ("vdsp_refuse_wmfw", base_wmfw),
+            ("vdsp_refuse_sram", base_sram),
+            ("vdsp_refuse_renamed_elf", renamed_elf),
+        ):
+            expect_rc(
+                run_cli(
+                    bin_path,
+                    [
+                        "rpmsg-encode", "--out", str(bad_base),
+                        "--pid", "1", "--tid", "1", "--cmd", "1", "--msg-id", "1", "--force",
+                    ],
+                    ld_lib_path=ldp,
+                ),
+                2, lbl,
+            )
+        check(base_wmfw.read_bytes()[:4] == b"WMFW", "vdsp base.wmfw altered")
+        check(base_sram.read_bytes() == b"SRAM_BASE_DATA", "vdsp sram.bin altered")
+        check(renamed_elf.read_bytes()[:4] == b"\x7fELF", "vdsp renamed ELF altered")
+
+        # submit-xrp output protection: existing file without --force (-EEXIST), input collision (-EPERM), --force ok
+        p = run_cli(
+            bin_path,
+            ["submit-xrp", "--mock", "--in", str(sub_in), "--out", str(sub_out), "--json"],
+            ld_lib_path=ldp,
+        )
+        expect_rc(p, 1, "submit_xrp_refuse_existing_without_force")
+        sj_eexist = json.loads(p.stdout)
+        check(
+            sj_eexist["stage"] == "write_out" and sj_eexist["neg_errno"] == -17,
+            f"expected -EEXIST (-17) on write_out, got {sj_eexist}",
+        )
+
+        p = run_cli(
+            bin_path,
+            ["submit-xrp", "--mock", "--in", str(sub_in), "--out", str(sub_in), "--force", "--json"],
+            ld_lib_path=ldp,
+        )
+        expect_rc(p, 1, "submit_xrp_refuse_input_even_with_force")
+        sj_eperm = json.loads(p.stdout)
+        check(
+            sj_eperm["stage"] == "write_out" and sj_eperm["neg_errno"] == -1,
+            f"expected -EPERM (-1) on input collision, got {sj_eperm}",
+        )
+
+        p = run_cli(
+            bin_path,
+            ["submit-xrp", "--mock", "--in", str(sub_in), "--out", str(sub_out), "--force", "--json"],
+            ld_lib_path=ldp,
+        )
+        expect_rc(p, 0, "submit_xrp_allow_ordinary_with_force")
+        check(sub_out.read_bytes() == sub_payload, "submit_xrp --force bytes mismatch")
+        passed += 12
+
+        # 7h. P1-10C: Current-round production manifest consumption check (if passed by pipeline)
+        if args.prod_manifest or args.artifacts_dir:
+            check(
+                bool(args.prod_manifest) and bool(args.artifacts_dir),
+                "--prod-manifest and --artifacts-dir must be provided together",
+            )
+            adir = Path(args.artifacts_dir).resolve()
+            prod_m = verify_stage_artifact_manifest(
+                Path(args.prod_manifest),
+                adir,
+                expected_manifest_sha256=args.expected_prod_manifest_sha256,
+                allowed_unhashed={
+                    "PRODUCTION-MANIFEST.json",
+                    "SHA256SUMS",
+                    "L1-host-5mode-fortify3.log",
+                    "L2-build-elf-hygiene.log",
+                    "L3-e2e-golden-replay.log",
+                    "build-gate-report.json",
+                    "plugin_templates/PLUGIN-MANIFEST.json",
+                    "plugin_templates/SHA256SUMS.plugins",
+                },
+                label="vdsp_l3_prod_manifest",
+            )
+            check(
+                prod_m.get("station") == "F-2",
+                f"unexpected station in VDSP PRODUCTION-MANIFEST.json: {prod_m.get('station')!r}",
+            )
+            for ex_name in prod_m.get("production_example_artifacts", []):
+                check(ex_name in prod_m["files"], f"example artifact missing from manifest files: {ex_name}")
+            p_ex_rp = run_cli(
+                bin_path,
+                ["rpmsg-inspect", "--in", str(adir / "open_rpmsg_cancel_pid_sample.xrpm"), "--format", "frame", "--json"],
+                ld_lib_path=ldp,
+            )
+            expect_rc(p_ex_rp, 0, "current_round_rpmsg_example_inspect")
+            rp_ex_j = json.loads(p_ex_rp.stdout)
+            check(
+                rp_ex_j.get("valid") is True and rp_ex_j.get("cmd") == 100 and rp_ex_j.get("msg_id") == 0x1001,
+                f"unexpected current-round rpmsg example inspect JSON: {rp_ex_j}",
+            )
+            p_ex_lut = run_cli(
+                bin_path,
+                ["lut-validate", "--in", str(adir / "open_warm_filmic_tile8x8_64.xl3d"), "--format", "bin", "--json"],
+                ld_lib_path=ldp,
+            )
+            expect_rc(p_ex_lut, 0, "current_round_lut_example_validate")
+            lut_ex_j = json.loads(p_ex_lut.stdout)
+            check(
+                lut_ex_j.get("valid") is True and lut_ex_j.get("dim") == 64,
+                f"unexpected current-round lut example validate JSON: {lut_ex_j}",
+            )
+            passed += 3
 
         # 8. Optional read-only stock header compatibility check (zero copy into repo)
         if args.stock_vdsp_lut3d and Path(args.stock_vdsp_lut3d).is_file():
@@ -1479,7 +2039,7 @@ def main() -> int:
             ], ld_lib_path=ldp)
             expect_rc(p, 0, "stock_vdsp_lut3d_ro_compat")
             sj = json.loads(p.stdout)
-            assert sj["valid"] and sj["elf_class"] == 1 and sj["arch"] == "xtensa" and sj["mmio_clean"] and sj["iova_clean"]
+            check(sj["valid"] and sj["elf_class"] == 1 and sj["arch"] == "xtensa" and sj["mmio_clean"] and sj["iova_clean"], 'sj["valid"] and sj["elf_class"] == 1 and sj["arch"] == "xtensa" and sj["mmio_clean"] and sj["iova...')
             stock_ro_checked += 1
             passed += 2
 
@@ -1488,8 +2048,8 @@ def main() -> int:
             hdr8 = sn.read_bytes()[:32]
             msp, reset_vec = struct.unpack("<II", hdr8[:8])
             # Verify ARMv8-M vector table inside imgmem [0x60000000..0x60A00000] & Thumb bit
-            assert 0x60000000 <= msp < 0x60A00000
-            assert 0x60000000 <= reset_vec < 0x60A00000 and (reset_vec & 1) == 1
+            check(0x60000000 <= msp < 0x60A00000, '0x60000000 <= msp < 0x60A00000')
+            check(0x60000000 <= reset_vec < 0x60A00000 and (reset_vec & 1) == 1, '0x60000000 <= reset_vec < 0x60A00000 and (reset_vec & 1) == 1')
             stock_ro_checked += 1
             passed += 1
 

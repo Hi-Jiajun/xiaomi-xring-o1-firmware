@@ -129,8 +129,8 @@ def resolve_device_libc(explicit_path: str | None, require: bool) -> Path | None
         return p
     home = Path.home()
     for cand in (
-        home / ".cache/uniohos-tmp/cmm115_ioctl_audit/sys_lib/ld-musl-aarch64.so.1",
-        home / ".cache/uniohos-tmp/silicon-5point-raw-20261207/libs/ld-musl-aarch64.so.1",
+        home / ".cache/paeonia-tmp/cmm115_ioctl_audit/sys_lib/ld-musl-aarch64.so.1",
+        home / ".cache/paeonia-tmp/silicon-5point-raw-20261207/libs/ld-musl-aarch64.so.1",
     ):
         if cand.is_file():
             return cand
@@ -144,12 +144,12 @@ def resolve_ohos_toolchain(args: argparse.Namespace) -> tuple[Path, list[str], P
     llvm_root = (
         Path(args.llvm_root)
         if args.llvm_root
-        else (home / "uniohos-toolchains/llvm")
+        else (home / "paeonia-toolchains/llvm")
     )
     sysroot = (
         Path(args.ohos_sysroot)
         if args.ohos_sysroot
-        else (home / ".cache/uniohos-tmp/r206-sdk/command-line-tools/sdk/default/openharmony/native/sysroot")
+        else (home / ".cache/paeonia-tmp/r206-sdk/command-line-tools/sdk/default/openharmony/native/sysroot")
     )
     inc_flags: list[str] = []
     if (sysroot / "usr/include/aarch64-linux-ohos").is_dir():

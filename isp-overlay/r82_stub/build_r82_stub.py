@@ -123,7 +123,7 @@ def main() -> int:
     llvm_root = (
         Path(args.llvm_root).resolve()
         if args.llvm_root
-        else (Path.home() / "uniohos-toolchains/llvm")
+        else (Path.home() / "paeonia-toolchains/llvm")
     )
     readelf = llvm_root / "bin/llvm-readelf"
     objdump = llvm_root / "bin/llvm-objdump"

@@ -2,9 +2,9 @@
 
 # XRING O1 开源固件与工具仓
 
-[![CI 状态](https://github.com/Hi-Jiajun/xiaomi-xring-o1-firmware/actions/workflows/ci.yml/badge.svg)](https://github.com/Hi-Jiajun/xiaomi-xring-o1-firmware/actions/workflows/ci.yml) [![最新版本](https://img.shields.io/github/v/release/Hi-Jiajun/xiaomi-xring-o1-firmware?include_prereleases&label=Release)](https://github.com/Hi-Jiajun/xiaomi-xring-o1-firmware/releases) [![开源许可证: Apache-2.0 OR MIT](https://img.shields.io/badge/License-Apache--2.0_OR_MIT-2563eb)](#5-开源许可证贡献与安全边界) [![官方文档站](https://img.shields.io/badge/Docs-UniOHOS_Portal-0A59F7)](https://uniohos.github.io/docs/zh/devices/xiaomi-dijun)
+[![CI 状态](https://github.com/Hi-Jiajun/xiaomi-xring-o1-firmware/actions/workflows/ci.yml/badge.svg)](https://github.com/Hi-Jiajun/xiaomi-xring-o1-firmware/actions/workflows/ci.yml) [![最新版本](https://img.shields.io/github/v/release/Hi-Jiajun/xiaomi-xring-o1-firmware?include_prereleases&label=Release)](https://github.com/Hi-Jiajun/xiaomi-xring-o1-firmware/releases) [![开源许可证: Apache-2.0 OR MIT](https://img.shields.io/badge/License-Apache--2.0_OR_MIT-23644C)](#5-开源许可证贡献与安全边界) [![官方文档站](https://img.shields.io/badge/Docs-PaeoniaOS_Portal-D62846)](https://paeoniaos.github.io/docs/zh/devices/xiaomi-dijun)
 
-> **官方文档专题**：[Xiaomi 15S Pro（`dijun` / 玄戒 `XRING O1`）开源固件轨 — UniOHOS 文档站](https://uniohos.github.io/docs/zh/devices/xiaomi-dijun)  
+> **官方文档专题**：[Xiaomi 15S Pro（`dijun` / 玄戒 `XRING O1`）开源固件轨 — PaeoniaOS 文档站](https://paeoniaos.github.io/docs/zh/devices/xiaomi-dijun)  
 > **零原厂二进制红线**：本仓仅收纳纯文本源码、声明式预设与协议文档，严禁收纳任何 `.wmfw`/`.bin`/`.ta`/`.mbn`/`.elf` 固件文件或厂商参数转储。
 
 面向玄戒 XRING O1 平台（覆盖小米 15S Pro 与小米平板 7 Ultra 等同芯设备）的操作系统中立、独立开源底层明文固件工具链、硬件安全校验器、协议规范文档与独立交叉构建脚本集合。
@@ -25,7 +25,7 @@
 | [`docs/VDSP-XRP-PLUGIN-PROTOCOL.zh-CN.md`](docs/VDSP-XRP-PLUGIN-PROTOCOL.zh-CN.md) | 现役 | `Apache-2.0 OR MIT` | XRING O1 VDSP（`hpc_xrp_hw_boot`）电源/解复位/SMMU 安全边界、XRP 命令队列与 IOVA 地图、`"XVDP"` 插件包及 8x8 Tile `64x64x64` 3D LUT 规范（`F-2`） |
 | [`docs/NPU-RPMSG-PROTOCOL.zh-CN.md`](docs/NPU-RPMSG-PROTOCOL.zh-CN.md) | 现役 | `Apache-2.0 OR MIT` | 实证 VirtIO-RPMSG 共享内存与传输规范、16B `npu_msg_header` 线缆协议及 `"XRPM"` 防重放封装（`F-2`） |
 | [`docs/ISP-OVERLAY-AND-R82-BOOT.zh-CN.md`](docs/ISP-OVERLAY-AND-R82-BOOT.zh-CN.md) | 现役 | `Apache-2.0 OR MIT` | `"XISO"` v1 叠加包规范、`V1_7::SetColorCube` `786,432 B` 对接契约及双核 Cortex-R82 `XRISP_NORMAL_BOOT` / `248 B` `.resource_table` 隔离研究规范（`F-3`） |
-| [`scripts/check_repo_hygiene.py`](scripts/check_repo_hygiene.py) | 现役 | `Apache-2.0 OR MIT` | 自动化仓库卫生与 DCO 门禁（`--check-dco`、100% SPDX、0 二进制、0 hex/浮点转储数组、0 宿主机路径/隐私泄露、0 `U+00B7`，内置 27 项负向变异自测） |
+| [`scripts/check_repo_hygiene.py`](scripts/check_repo_hygiene.py) | 现役 | `Apache-2.0 OR MIT` | 自动化仓库卫生与 DCO 门禁（`--check-dco`、100% SPDX、0 二进制、0 hex/浮点转储数组、0 宿主机路径/隐私泄露、0 `U+00B7`，内置 37 项负向变异自测） |
 
 ---
 
@@ -63,8 +63,8 @@ make verify
 
 ## 4. 上下游协同与关联生态仓库
 
-- **官方文档站点**：[Xiaomi 15S Pro（`dijun` / 玄戒 `XRING O1`）专题文档](https://uniohos.github.io/docs/zh/devices/xiaomi-dijun)
-- **UniOHOS BSP 适配消费者**：[`UniOHOS-Devices/xiaomi-xring-o1-bsp`](https://github.com/UniOHOS-Devices/xiaomi-xring-o1-bsp)（`common/audio-bt-dac/`、`common/camera-daemon/`）
+- **官方文档站点**：[Xiaomi 15S Pro（`dijun` / 玄戒 `XRING O1`）专题文档](https://paeoniaos.github.io/docs/zh/devices/xiaomi-dijun)
+- **PaeoniaOS BSP 适配消费者**：[`PaeoniaOS-Devices/xiaomi-xring-o1-bsp`](https://github.com/PaeoniaOS-Devices/xiaomi-xring-o1-bsp)（`common/audio-bt-dac/`、`common/camera-daemon/`）
 - **配套开源内核与用户态驱动**：[`Hi-Jiajun/xiaomi-xring-o1-user-drivers`](https://github.com/Hi-Jiajun/xiaomi-xring-o1-user-drivers)、[`Hi-Jiajun/xiaomi-xring-o1-kernel-modules`](https://github.com/Hi-Jiajun/xiaomi-xring-o1-kernel-modules)、[`Hi-Jiajun/xiaomi-dijun-devicetree`](https://github.com/Hi-Jiajun/xiaomi-dijun-devicetree)
 
 ---

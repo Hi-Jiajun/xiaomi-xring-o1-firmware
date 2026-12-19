@@ -1037,7 +1037,7 @@ def main() -> int:
     llvm_root = (
         Path(args.llvm_root)
         if args.llvm_root
-        else (Path.home() / "uniohos-toolchains/llvm")
+        else (Path.home() / "paeonia-toolchains/llvm")
     )
     work_base = (
         Path(args.work_dir).resolve()

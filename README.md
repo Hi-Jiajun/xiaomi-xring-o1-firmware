@@ -39,11 +39,20 @@ This repository strictly contains **source code, declarative text presets, and d
 4. **Hardware Safety First**:
    - **`F-1` (`cirrus-csdsp/`)**: Fail-closed **`VBST <= 64%`** (`<= 7040 mV`) boost ceiling, `<= 0.0 dB` speaker EQ/master gain limits, speaker thermal/RMS/DC-resistance windows, and LRA excursion, duty-cycle, duration, F0, and DC-offset guardrails.
    - **`F-2` (`vdsp-xrp/`)**: Fail-closed ELF32/ELF64 bounds/alignment/W^X/MMIO/IOVA boundary guardrails (`0xE9000000..0xE9FFFFFF`, stock SRAM/SROM/COMM/MDR/DTS reserves), `"XVDP"` CRC-32 plugin manifests, strict `[0.0, 1.0]` finite 3D LUT validation, and `"XRPM"` CRC-32 + 64-slot sliding-window anti-replay RPMSG framing.
-   - **`F-3` (`isp-overlay/`)**: Fail-closed `"XISO"` v1 (`384 B`, CRC-32 + FIPS 180-4 SHA-256) overlay validation (finite photometric limits, CCM row-sum `[0.25, 2.00]` and determinant `[0.10, 4.00]`, monotonic `[0, 1]` 1D tone curves, RFC 3629 UTF-8 watermark anti-injection blocking C0/C1/BiDi overrides), `V1_7::SetColorCube` `786,432 B` RGB24 export, isolated Cortex-R82 `ELFCLASS64` / `248 B` `.resource_table` auditor (strict `< 0x85C00000` `rproc-boot-da`, `W^X`, MMIO & `XRING_CONT` block), and zero-poisoning `XRISP_NORMAL_BOOT` state machine rejecting Tier 5 TEE scenes.
+   - **`F-3` (`isp-overlay/`)**: Fail-closed `"XISO"` v1 (`384 B`, CRC-32 + FIPS 180-4 SHA-256) overlay validator:
+     - Checks finite photometric limits, CCM row-sum `[0.25, 2.00]` and determinant `[0.10, 4.00]`, monotonic `[0, 1]` 1D tone curves, and RFC 3629 UTF-8 watermark anti-injection (blocking C0/C1/BiDi overrides).
+     - Exports `V1_7::SetColorCube` (`786,432 B` RGB24).
+     - Includes an isolated Cortex-R82 `ELFCLASS64` / `248 B` `.resource_table` auditor (enforcing `< 0x85C00000` `rproc-boot-da`, `W^X`, MMIO and `XRING_CONT` blocks) and a zero-poisoning `XRISP_NORMAL_BOOT` state machine rejecting Tier 5 TEE scenes.
 
-- **L1 (Host Logic & Memory Safety)**: 5-mode unit and concurrency test suites (`normal`, `asan_ubsan_lsan` with `-ftrivial-auto-var-init=pattern`, `tsan` + 5x stress reruns, `fortify3_clang`, `fortify3_gcc`, plus 20,000-round deterministic fuzzing in `F-3`) and standalone `Makefile` verification across `cirrus-csdsp`, `vdsp-xrp`, and `isp-overlay`.
-- **L2 (Deterministic Cross-Build & Audits)**: Dual-pass reproducible builds (`Clean R1 == R2`) for `ohos-aarch64` (musl + BTI/PAC), `linux-aarch64` (glibc FORTIFY=3), and `linux-x86_64` (glibc FORTIFY=3), covering `.a`, `.so` (strictly exporting `xring_csdsp_*`, `xring_vdsp_*`/`xring_rpmsg_*`, or `xring_isp_*`), PIE CLIs, freestanding plugin templates, the isolated `xring_r82_research_stub.elf` (`-mcpu=cortex-r82`), and deterministic generated examples, with full ELF security audit (`FULL RELRO`, `BIND_NOW`, `TEXTREL=0`, `R?WE=0`, `fchmod=0`, `chmod=0`, `emutls=0`, `obj_abort=0`, `home_path_leak=0`, `DT_NEEDED=[libc.so]` / `[libc.so.6]`).
-- **L3 (End-to-End CLI & Negative Fuzzing)**: Static, dynamic `.so`, and ASan CLI end-to-end replay covering deterministic generation/conversion, `SetColorCube` `786,432 B` export, single-byte tamper interception, malformed inputs, strict `rc=2` argument diagnostics, `NAME_MAX (255)` atomic write, FIFO/symlink rejection, `kernfs` streaming reads, plugin runtime checks, and optional read-only header compatibility inspection against locally mounted stock files.
+- **L1 (Host Logic & Memory Safety)**: 5-mode unit and concurrency suites across `cirrus-csdsp`, `vdsp-xrp`, and `isp-overlay`:
+  - `normal`, `asan_ubsan_lsan` (with `-ftrivial-auto-var-init=pattern`), `tsan` (5x stress reruns), `fortify3_clang`, and `fortify3_gcc`.
+  - Includes 20,000-round deterministic fuzzing in `F-3` and standalone `Makefile` checks.
+- **L2 (Deterministic Cross-Build & Audits)**: Dual-pass reproducible builds (`Clean R1 == R2`) for `ohos-aarch64` (musl + BTI/PAC), `linux-aarch64`, and `linux-x86_64` (glibc FORTIFY=3):
+  - Covers `.a`, `.so` (strictly exporting `xring_csdsp_*`, `xring_vdsp_*`/`xring_rpmsg_*`, or `xring_isp_*`), PIE CLIs, freestanding plugin templates, and the isolated `xring_r82_research_stub.elf` (`-mcpu=cortex-r82`).
+  - Audits `FULL RELRO`, `BIND_NOW`, `TEXTREL=0`, `R?WE=0`, `fchmod=0`, `chmod=0`, `emutls=0`, `obj_abort=0`, `home_path_leak=0`, and `DT_NEEDED=[libc.so]` / `[libc.so.6]`.
+- **L3 (End-to-End CLI & Negative Fuzzing)**: Static, dynamic `.so`, and ASan CLI end-to-end replay:
+  - Covers deterministic generation/conversion, `SetColorCube` `786,432 B` export, single-byte tamper interception, malformed inputs, and strict `rc=2` argument diagnostics.
+  - Verifies `NAME_MAX (255)` atomic write, FIFO/symlink rejection, `kernfs` streaming reads, plugin runtime checks, and optional read-only header checks against local stock files.
 
 ---
 
@@ -61,7 +70,7 @@ make verify
 
 ---
 
-## 4. Upstream & Downstream Ecosystem
+## 4. Related Repositories
 
 - **Official Documentation Portal**: [Xiaomi 15S Pro (`dijun` / `XRING O1`) Guide](https://paeoniaos.github.io/docs/devices/xiaomi-dijun)
 - **PaeoniaOS BSP Consumers**: [`PaeoniaOS-Devices/xiaomi-xring-o1-bsp`](https://github.com/PaeoniaOS-Devices/xiaomi-xring-o1-bsp) (`common/audio-bt-dac/`, `common/camera-daemon/`)

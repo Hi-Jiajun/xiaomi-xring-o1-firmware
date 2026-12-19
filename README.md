@@ -2,9 +2,9 @@
 
 # XRING O1 Open Firmware
 
-[![CI](https://github.com/Hi-Jiajun/xiaomi-xring-o1-firmware/actions/workflows/ci.yml/badge.svg)](https://github.com/Hi-Jiajun/xiaomi-xring-o1-firmware/actions/workflows/ci.yml) [![Latest Release](https://img.shields.io/github/v/release/Hi-Jiajun/xiaomi-xring-o1-firmware?include_prereleases&label=Release)](https://github.com/Hi-Jiajun/xiaomi-xring-o1-firmware/releases) [![License: Apache-2.0 OR MIT](https://img.shields.io/badge/License-Apache--2.0_OR_MIT-2563eb)](#5-license-contributing-and-security) [![Docs Portal](https://img.shields.io/badge/Docs-UniOHOS_Portal-0A59F7)](https://uniohos.github.io/docs/devices/xiaomi-dijun)
+[![CI](https://github.com/Hi-Jiajun/xiaomi-xring-o1-firmware/actions/workflows/ci.yml/badge.svg)](https://github.com/Hi-Jiajun/xiaomi-xring-o1-firmware/actions/workflows/ci.yml) [![Latest Release](https://img.shields.io/github/v/release/Hi-Jiajun/xiaomi-xring-o1-firmware?include_prereleases&label=Release)](https://github.com/Hi-Jiajun/xiaomi-xring-o1-firmware/releases) [![License: Apache-2.0 OR MIT](https://img.shields.io/badge/License-Apache--2.0_OR_MIT-23644C)](#5-license-contributing-and-security) [![Docs Portal](https://img.shields.io/badge/Docs-PaeoniaOS_Portal-D62846)](https://paeoniaos.github.io/docs/devices/xiaomi-dijun)
 
-> **Official Documentation**: [Xiaomi 15S Pro (`dijun` / `XRING O1`) Open Firmware Track — UniOHOS Docs Portal](https://uniohos.github.io/docs/devices/xiaomi-dijun)  
+> **Official Documentation**: [Xiaomi 15S Pro (`dijun` / `XRING O1`) Open Firmware Track — PaeoniaOS Docs Portal](https://paeoniaos.github.io/docs/devices/xiaomi-dijun)  
 > **Zero Vendor Binaries**: Pure-source firmware tooling, safety validators, and declarative presets only; zero extracted `.wmfw`/`.bin`/`.ta`/`.mbn`/`.elf` payloads.
 
 Independent, OS-neutral open-source firmware tooling, safety validators, protocol documentation, and plaintext coprocessor build scripts for the Xiaomi XRING O1 platform (covering Xiaomi 15S Pro and Xiaomi Pad 7 Ultra).
@@ -25,7 +25,7 @@ Dual-licensed under **Apache-2.0 OR MIT** ([`LICENSE-APACHE`](LICENSE-APACHE), [
 | [`docs/VDSP-XRP-PLUGIN-PROTOCOL.md`](docs/VDSP-XRP-PLUGIN-PROTOCOL.md) | Active | `Apache-2.0 OR MIT` | XRING O1 VDSP (`hpc_xrp_hw_boot`) power/reset/SMMU boundary, XRP queue & IOVA map, `"XVDP"` plugin manifest, and 8x8 Tile `64x64x64` 3D LUT specification (`F-2`) |
 | [`docs/NPU-RPMSG-PROTOCOL.md`](docs/NPU-RPMSG-PROTOCOL.md) | Active | `Apache-2.0 OR MIT` | Verified VirtIO-RPMSG transport layout, 16-byte `npu_msg_header` wire contract, and `"XRPM"` anti-replay framing (`F-2`) |
 | [`docs/ISP-OVERLAY-AND-R82-BOOT.md`](docs/ISP-OVERLAY-AND-R82-BOOT.md) | Active | `Apache-2.0 OR MIT` | `"XISO"` v1 overlay spec, `V1_7::SetColorCube` `786,432 B` contract, and verified dual Cortex-R82 `XRISP_NORMAL_BOOT` / `248 B` `.resource_table` research specification (`F-3`) |
-| [`scripts/check_repo_hygiene.py`](scripts/check_repo_hygiene.py) | Active | `Apache-2.0 OR MIT` | Automated hygiene & DCO gate (`--check-dco`, 100% SPDX, zero binaries, zero hex/float dump arrays, zero host paths/PII, zero `U+00B7`, plus 27 negative mutation self-tests) |
+| [`scripts/check_repo_hygiene.py`](scripts/check_repo_hygiene.py) | Active | `Apache-2.0 OR MIT` | Automated hygiene & DCO gate (`--check-dco`, 100% SPDX, zero binaries, zero hex/float dump arrays, zero host paths/PII, zero `U+00B7`, plus 37 negative mutation self-tests) |
 
 ---
 
@@ -63,8 +63,8 @@ make verify
 
 ## 4. Upstream & Downstream Ecosystem
 
-- **Official Documentation Portal**: [Xiaomi 15S Pro (`dijun` / `XRING O1`) Guide](https://uniohos.github.io/docs/devices/xiaomi-dijun)
-- **UniOHOS BSP Consumers**: [`UniOHOS-Devices/xiaomi-xring-o1-bsp`](https://github.com/UniOHOS-Devices/xiaomi-xring-o1-bsp) (`common/audio-bt-dac/`, `common/camera-daemon/`)
+- **Official Documentation Portal**: [Xiaomi 15S Pro (`dijun` / `XRING O1`) Guide](https://paeoniaos.github.io/docs/devices/xiaomi-dijun)
+- **PaeoniaOS BSP Consumers**: [`PaeoniaOS-Devices/xiaomi-xring-o1-bsp`](https://github.com/PaeoniaOS-Devices/xiaomi-xring-o1-bsp) (`common/audio-bt-dac/`, `common/camera-daemon/`)
 - **Companion Kernel & Userspace Drivers**: [`Hi-Jiajun/xiaomi-xring-o1-user-drivers`](https://github.com/Hi-Jiajun/xiaomi-xring-o1-user-drivers), [`Hi-Jiajun/xiaomi-xring-o1-kernel-modules`](https://github.com/Hi-Jiajun/xiaomi-xring-o1-kernel-modules), [`Hi-Jiajun/xiaomi-dijun-devicetree`](https://github.com/Hi-Jiajun/xiaomi-dijun-devicetree)
 
 ---

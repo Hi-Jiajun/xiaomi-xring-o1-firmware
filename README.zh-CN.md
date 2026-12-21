@@ -2,7 +2,7 @@
 
 # XRING O1 开源固件与工具仓
 
-[![CI 状态](https://github.com/Hi-Jiajun/xiaomi-xring-o1-firmware/actions/workflows/ci.yml/badge.svg)](https://github.com/Hi-Jiajun/xiaomi-xring-o1-firmware/actions/workflows/ci.yml) [![最新版本](https://img.shields.io/github/v/release/Hi-Jiajun/xiaomi-xring-o1-firmware?include_prereleases&label=%E7%89%88%E6%9C%AC)](https://github.com/Hi-Jiajun/xiaomi-xring-o1-firmware/releases) [![开源许可证：Apache-2.0 OR MIT](https://img.shields.io/badge/%E8%AE%B8%E5%8F%AF%E8%AF%81-Apache--2.0_OR_MIT-23644C)](#5-开源许可证贡献与安全边界) [![官方文档站](https://img.shields.io/badge/%E6%96%87%E6%A1%A3-PaeoniaOS_%E4%B8%AD%E6%96%87%E9%97%A8%E6%88%B7-D62846)](https://paeoniaos.github.io/docs/zh/devices/xiaomi-dijun)
+[![CI 状态](https://github.com/Hi-Jiajun/xiaomi-xring-o1-firmware/actions/workflows/ci.yml/badge.svg)](https://github.com/Hi-Jiajun/xiaomi-xring-o1-firmware/actions/workflows/ci.yml) [![最新版本](https://img.shields.io/github/v/release/Hi-Jiajun/xiaomi-xring-o1-firmware?include_prereleases&label=%E7%89%88%E6%9C%AC)](https://github.com/Hi-Jiajun/xiaomi-xring-o1-firmware/releases) [![开源许可证：Apache-2.0 OR MIT](https://img.shields.io/badge/%E8%AE%B8%E5%8F%AF%E8%AF%81-Apache--2.0_OR_MIT-23644C)](#5-开源许可证byof贡献与安全边界) [![官方文档站](https://img.shields.io/badge/%E6%96%87%E6%A1%A3-PaeoniaOS_%E4%B8%AD%E6%96%87%E9%97%A8%E6%88%B7-D62846)](https://paeoniaos.github.io/docs/zh/devices/xiaomi-dijun)
 
 > **官方文档专题**：[Xiaomi 15S Pro（`dijun` / 玄戒 `XRING O1`）开源固件轨：PaeoniaOS 文档站](https://paeoniaos.github.io/docs/zh/devices/xiaomi-dijun)  
 > **零原厂二进制红线**：本仓仅收纳纯文本源码、声明式预设与协议文档，严禁收纳任何 `.wmfw`/`.bin`/`.ta`/`.mbn`/`.elf` 固件文件或厂商参数转储。
@@ -76,8 +76,10 @@ make verify
 
 ---
 
-## 5. 开源许可证、贡献与安全边界
+## 5. 开源许可证、BYOF、贡献与安全边界
 
-- 采用 **`Apache-2.0 OR MIT`** 双宽松开源许可（详见 [`LICENSE-APACHE`](LICENSE-APACHE) 与 [`LICENSE-MIT`](LICENSE-MIT)）。
+- 采用 **`Apache-2.0 OR MIT`** 双宽松开源许可（详见 [`LICENSE-APACHE`](LICENSE-APACHE) 与 [`LICENSE-MIT`](LICENSE-MIT)）；许可摘要、BYOF 承诺、第三方归属核查及公共标准引用见 [`NOTICE`](NOTICE)。
+- **BYOF（自备原厂固件）承诺**：本仓库不托管、不镜像、不分发任何原厂闭源固件二进制（`.wmfw`、`.bin`、`.ta`、`.mbn`、`.elf`、`.img`、`.so`、`.ko`），仅提供纯文本脚本、校验器、声明式预设与协议文档；目标设备运行所需的任何原厂底包固件均须由用户从其本人合法持有的设备中自行提取。
+- **商标与非隶属声明**：本项目为独立开源工程，与小米科技（Xiaomi）、玄戒科技（XRING）、华为（Huawei）、OpenHarmony、HarmonyOS、Cirrus Logic 及联发科（MediaTek）均无官方隶属、背书或赞助关系；文中商标与硬件标识仅用于设备兼容与互操作性说明。
 - 全部提交须附带 DCO 1.1 签署行（`Signed-off-by: Name <email>`），详见 [`CONTRIBUTING.zh-CN.md`](CONTRIBUTING.zh-CN.md) 与 [`CONTRIBUTING.md`](CONTRIBUTING.md)。
 - 硬件保护边界缺陷或解析器安全问题请遵循 [`SECURITY.zh-CN.md`](SECURITY.zh-CN.md) 与 [`SECURITY.md`](SECURITY.md)。

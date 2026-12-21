@@ -2,7 +2,7 @@
 
 # XRING O1 Open Firmware
 
-[![CI](https://github.com/Hi-Jiajun/xiaomi-xring-o1-firmware/actions/workflows/ci.yml/badge.svg)](https://github.com/Hi-Jiajun/xiaomi-xring-o1-firmware/actions/workflows/ci.yml) [![Latest Release](https://img.shields.io/github/v/release/Hi-Jiajun/xiaomi-xring-o1-firmware?include_prereleases&label=Release)](https://github.com/Hi-Jiajun/xiaomi-xring-o1-firmware/releases) [![License: Apache-2.0 OR MIT](https://img.shields.io/badge/License-Apache--2.0_OR_MIT-23644C)](#5-license-contributing-and-security) [![Docs Portal](https://img.shields.io/badge/Docs-PaeoniaOS_Portal-D62846)](https://paeoniaos.github.io/docs/devices/xiaomi-dijun)
+[![CI](https://github.com/Hi-Jiajun/xiaomi-xring-o1-firmware/actions/workflows/ci.yml/badge.svg)](https://github.com/Hi-Jiajun/xiaomi-xring-o1-firmware/actions/workflows/ci.yml) [![Latest Release](https://img.shields.io/github/v/release/Hi-Jiajun/xiaomi-xring-o1-firmware?include_prereleases&label=Release)](https://github.com/Hi-Jiajun/xiaomi-xring-o1-firmware/releases) [![License: Apache-2.0 OR MIT](https://img.shields.io/badge/License-Apache--2.0_OR_MIT-23644C)](#5-license-byof-contributing-and-security) [![Docs Portal](https://img.shields.io/badge/Docs-PaeoniaOS_Portal-D62846)](https://paeoniaos.github.io/docs/devices/xiaomi-dijun)
 
 > **Official Documentation**: [Xiaomi 15S Pro (`dijun` / `XRING O1`) Open Firmware Track — PaeoniaOS Docs Portal](https://paeoniaos.github.io/docs/devices/xiaomi-dijun)  
 > **Zero Vendor Binaries**: Pure-source firmware tooling, safety validators, and declarative presets only; zero extracted `.wmfw`/`.bin`/`.ta`/`.mbn`/`.elf` payloads.
@@ -78,8 +78,10 @@ make verify
 
 ---
 
-## 5. License, Contributing and Security
+## 5. License, BYOF, Contributing and Security
 
-- Dual-licensed under **`Apache-2.0 OR MIT`** ([`LICENSE-APACHE`](LICENSE-APACHE), [`LICENSE-MIT`](LICENSE-MIT)).
+- Dual-licensed under **`Apache-2.0 OR MIT`** ([`LICENSE-APACHE`](LICENSE-APACHE), [`LICENSE-MIT`](LICENSE-MIT)); see [`NOTICE`](NOTICE) for the license summary, BYOF policy, third-party attribution audit, and standards references.
+- **Bring Your Own Firmware (BYOF)**: This repository contains zero proprietary vendor firmware binaries; any stock base firmware required for runtime operation on target hardware must be extracted legally by users from devices they personally own.
+- **Non-Affiliation & Trademark Disclaimer**: This is an independent open-source project and is not affiliated with, endorsed by, or sponsored by Xiaomi Corporation, X-Ring technologies Inc., Huawei Technologies Co., Ltd., OpenHarmony, HarmonyOS, Cirrus Logic, Inc., or MediaTek Inc.; trademarks and hardware identifiers are used strictly for device compatibility and interoperability identification.
 - All commits must include a Developer Certificate of Origin sign-off (`Signed-off-by: Name <email>`). See [`CONTRIBUTING.md`](CONTRIBUTING.md).
 - Hardware safety flaws and parser security issues should follow [`SECURITY.md`](SECURITY.md).

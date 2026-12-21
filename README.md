@@ -2,9 +2,9 @@
 
 # XRING O1 Open Firmware
 
-[![CI](https://github.com/Hi-Jiajun/xiaomi-xring-o1-firmware/actions/workflows/ci.yml/badge.svg)](https://github.com/Hi-Jiajun/xiaomi-xring-o1-firmware/actions/workflows/ci.yml) [![Latest Release](https://img.shields.io/github/v/release/Hi-Jiajun/xiaomi-xring-o1-firmware?include_prereleases&label=Release)](https://github.com/Hi-Jiajun/xiaomi-xring-o1-firmware/releases) [![License: Apache-2.0 OR MIT](https://img.shields.io/badge/License-Apache--2.0_OR_MIT-23644C)](#5-license-byof-contributing-and-security) [![Docs Portal](https://img.shields.io/badge/Docs-PaeoniaOS_Portal-D62846)](https://paeoniaos.github.io/docs/devices/xiaomi-dijun)
+[![CI](https://github.com/Hi-Jiajun/xiaomi-xring-o1-firmware/actions/workflows/ci.yml/badge.svg)](https://github.com/Hi-Jiajun/xiaomi-xring-o1-firmware/actions/workflows/ci.yml) [![Latest Release](https://img.shields.io/github/v/release/Hi-Jiajun/xiaomi-xring-o1-firmware?include_prereleases&label=Release)](https://github.com/Hi-Jiajun/xiaomi-xring-o1-firmware/releases) [![License: Apache-2.0 OR MIT](https://img.shields.io/badge/License-Apache--2.0_OR_MIT-23644C)](#5-license-byof-contributing-and-security) [![Docs Portal](https://img.shields.io/badge/Docs-PaeoniaOS_Portal-D62846)](https://paeoniaos.com/devices/xiaomi-dijun)
 
-> **Official Documentation**: [Xiaomi 15S Pro (`dijun` / `XRING O1`) Open Firmware Track — PaeoniaOS Docs Portal](https://paeoniaos.github.io/docs/devices/xiaomi-dijun)  
+> **Official Documentation**: [Xiaomi 15S Pro (`dijun` / `XRING O1`) Open Firmware Track — PaeoniaOS Docs Portal](https://paeoniaos.com/devices/xiaomi-dijun)  
 > **Zero Vendor Binaries**: Pure-source firmware tooling, safety validators, and declarative presets only; zero extracted `.wmfw`/`.bin`/`.ta`/`.mbn`/`.elf` payloads.
 
 Independent, OS-neutral open-source firmware tooling, safety validators, protocol documentation, and plaintext coprocessor build scripts for the Xiaomi XRING O1 platform (covering Xiaomi 15S Pro and Xiaomi Pad 7 Ultra).
@@ -72,7 +72,7 @@ make verify
 
 ## 4. Related Repositories
 
-- **Official Documentation Portal**: [Xiaomi 15S Pro (`dijun` / `XRING O1`) Guide](https://paeoniaos.github.io/docs/devices/xiaomi-dijun)
+- **Official Documentation Portal**: [Xiaomi 15S Pro (`dijun` / `XRING O1`) Guide](https://paeoniaos.com/devices/xiaomi-dijun)
 - **PaeoniaOS BSP Consumers**: [`PaeoniaOS-Devices/xiaomi-xring-o1-bsp`](https://github.com/PaeoniaOS-Devices/xiaomi-xring-o1-bsp) (`common/audio-bt-dac/`, `common/camera-daemon/`)
 - **Companion Kernel & Userspace Drivers**: [`Hi-Jiajun/xiaomi-xring-o1-user-drivers`](https://github.com/Hi-Jiajun/xiaomi-xring-o1-user-drivers), [`Hi-Jiajun/xiaomi-xring-o1-kernel-modules`](https://github.com/Hi-Jiajun/xiaomi-xring-o1-kernel-modules), [`Hi-Jiajun/xiaomi-dijun-devicetree`](https://github.com/Hi-Jiajun/xiaomi-dijun-devicetree)
 
